@@ -83,7 +83,7 @@ def main():
     runtime = args.unit.removesuffix('.service') if config else 'relay-network'
     socket = '/run/' + runtime + '/control.sock'
     preserve = RUN_DIR / (runtime + '-preserve-once')
-    environment = f'Environment=RELAY_NETWORK_SOCKET={socket}\nEnvironment=RELAY_NETWORK_PRESERVE_FILE={preserve}\n'
+    environment = f'Environment=RELAY_NETWORK_SERVICE_REVISION=2\nEnvironment=RELAY_NETWORK_SOCKET={socket}\nEnvironment=RELAY_NETWORK_PRESERVE_FILE={preserve}\n'
     if config:
         environment += f'Environment=RELAY_TEST_DEVICE_CONFIG={config}\nEnvironment=RELAY_NETWORK_TEST_USER={args.test_user}\n'
     command = '/usr/bin/python3 ' + str(helper / 'network_manager.py')

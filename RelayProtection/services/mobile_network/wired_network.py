@@ -1,4 +1,4 @@
-"""Test-only eth0 profiles. Preparing never activates or edits an existing DHCP profile."""
+"""Managed eth0 profiles. Preparing never activates or edits an existing DHCP profile."""
 import ipaddress
 import json
 import os
@@ -77,7 +77,9 @@ class WiredNetwork:
         return {'available': True, 'configured': bool(config), 'interface': IFACE,
                 'mode': mode, 'linkUp': 'LOWER_UP' in device.get('flags', []),
                 'addresses': [f"{a['local']}/{a['prefixlen']}" for a in device.get('addr_info', []) if a.get('family') == 'inet'],
-                'directAddress': DIRECT_ADDRESS}
+                'directAddress': DIRECT_ADDRESS,
+                'computerAddress': str(DIRECT_NETWORK.network_address + 2),
+                'netmask': str(DIRECT_NETWORK.netmask)}
 
     async def check_conflicts(self, approved_direct=False):
         rows = json.loads(await self.run(IP, '-j', '-4', 'address', 'show'))
@@ -115,7 +117,8 @@ class WiredNetwork:
                 raise RuntimeError('wired_profile_conflict')
 
     async def prepare(self):
-        """Called by the privileged test installer, never by a browser request."""
+        """Called at privileged service startup, never by a browser request."""
+        await self.device()
         if CONFIG.exists():
             config = self.config()
             await self.verify(config)

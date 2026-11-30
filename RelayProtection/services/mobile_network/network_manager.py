@@ -25,10 +25,9 @@ SETUP_SCRIPT = Path(__file__).resolve().with_name('setup-relay-hotspot.sh')
 class NetworkManager:
     def __init__(self):
         self.lock = asyncio.Lock()
-        self.wired = None
-        if TEST_CONFIG or os.environ.get('RELAY_WIRED_DIRECT_TEST') == '1':
-            from wired_network import WiredNetwork
-            self.wired = WiredNetwork(self.run)
+        from wired_network import WiredNetwork
+        self.wired = WiredNetwork(self.run)
+        self.wired_error = None
 
     async def run(self, *args, timeout=40, input_data=None):
         env = os.environ.copy()
@@ -84,6 +83,8 @@ class NetworkManager:
                 state['wired'] = await self.wired.status()
             except (RuntimeError, OSError, ValueError, KeyError):
                 state['wired'] = {'available': False, 'configured': False}
+            if self.wired_error:
+                state['wired'].update(configured=False, error=self.wired_error)
         return state
 
     async def remember(self, ident):
@@ -113,6 +114,8 @@ class NetworkManager:
             if data.get('action') == 'switch_wired':
                 if not self.wired:
                     raise ValueError('invalid_network_action')
+                if self.wired_error:
+                    raise RuntimeError(self.wired_error)
                 await self.wired.switch(data.get('mode'))
                 return await self.status()
             if data.get('action') == 'configure_hotspot':
@@ -204,10 +207,19 @@ async def restore_startup(manager):
     # /run is cleared at boot, so normal saved-selection restoration still runs then.
     preserve = PRESERVE_ONCE.exists()
     PRESERVE_ONCE.unlink(missing_ok=True)
+    # Preparing profiles never activates a connection, including install handovers.
+    try:
+        await manager.wired.prepare()
+        manager.wired_error = None
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        manager.wired_error = str(exc) if isinstance(exc, RuntimeError) else 'wired_unavailable'
     if not preserve:
         await manager.restore()
-        if manager.wired:
-            await manager.wired.restore()
+        if manager.wired and not manager.wired_error:
+            try:
+                await manager.wired.restore()
+            except (RuntimeError, OSError, ValueError, KeyError):
+                manager.wired_error = 'wired_restore_failed'
 
 async def main():
     import grp

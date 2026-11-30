@@ -25,6 +25,7 @@ class WiredTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(p.stop)
         self.run = AsyncMock(return_value='')
         self.manager = wired.WiredNetwork(self.run)
+        self.manager.device = AsyncMock(return_value={})
         self.manager.verify = AsyncMock()
         self.manager.check_conflicts = AsyncMock()
         self.manager.current = AsyncMock(return_value=AUTO)
@@ -110,6 +111,7 @@ class WiredTests(unittest.IsolatedAsyncioTestCase):
     async def test_preparation_without_manifest_has_no_activation_or_gateway(self):
         self.config.unlink()
         manager = wired.WiredNetwork(self.run)
+        manager.device = AsyncMock(return_value={})
         manager.check_conflicts = AsyncMock()
         manager.current = AsyncMock(return_value=AUTO)
         manager.prop = AsyncMock(return_value='auto')
@@ -126,13 +128,13 @@ class WiredTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any('up' in c for c in calls))
         self.assertFalse(self.selection.exists())
 
-    async def test_root_wired_action_disabled_by_default(self):
+    async def test_production_wired_action_enabled_without_test_environment(self):
         with patch.dict('os.environ', {}, clear=True):
             manager = NetworkManager()
-        manager.run = AsyncMock()
-        with self.assertRaises(ValueError):
-            await manager.dispatch({'action': 'switch_wired', 'mode': 'direct'})
-        manager.run.assert_not_called()
+        manager.wired.switch = AsyncMock()
+        manager.status = AsyncMock(return_value={'wired': {'available': True}})
+        await manager.dispatch({'action': 'switch_wired', 'mode': 'direct'})
+        manager.wired.switch.assert_awaited_once_with('direct')
 
     async def test_gateway_wired_action_is_local_idle_and_test_only(self):
         from service import Gateway, Client

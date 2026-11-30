@@ -30,6 +30,24 @@ class HandoverTests(unittest.IsolatedAsyncioTestCase):
             manager.wired.restore.assert_awaited_once()
 
 
+class WiredStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_production_constructs_wired_without_test_flag(self):
+        with patch.object(network, 'TEST_CONFIG', None), patch.dict('os.environ', {}, clear=True):
+            self.assertIsNotNone(network.NetworkManager().wired)
+
+    async def test_prepare_failure_preserves_live_network_and_reports_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'preserve'
+            marker.touch()
+            manager = AsyncMock()
+            manager.wired.prepare.side_effect = RuntimeError('wired_subnet_conflict')
+            with patch.object(network, 'PRESERVE_ONCE', marker):
+                await network.restore_startup(manager)
+            self.assertEqual(manager.wired_error, 'wired_subnet_conflict')
+            manager.restore.assert_not_called()
+            manager.wired.restore.assert_not_called()
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
