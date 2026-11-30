@@ -178,8 +178,11 @@ class AutoCal:
             failures.append(f"cached {self._dmmResource}: {exc}")
             self._closeDmm()
         try:
-            import pyvisa
-            self._rm = self._rm or pyvisa.ResourceManager("@py")
+            from logic.VisaWorker import ResourceManager
+            if self._rm is not None and not self._rm.alive:
+                self._rm.close()
+                self._rm = None
+            self._rm = self._rm or ResourceManager()
             resources = [resource] if resource else self._rm.list_resources()
             # Keep the previously working preference for the local USB/GPIB DMM.
             resources = sorted(resources, key=lambda name: not any(

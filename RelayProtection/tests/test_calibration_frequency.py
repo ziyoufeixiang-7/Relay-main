@@ -1372,7 +1372,7 @@ class Agilent34410aTests(unittest.IsolatedAsyncioTestCase):
         if frequency_mode:
             options.update(calibrationMode="ac_frequency", frequenciesHz=[55, 155, 3000], referenceRms=0.5)
         legacy_before = self.files.path.read_bytes()
-        with patch.dict(sys.modules, {"pyvisa": visa}), patch("logic.AutoCal.time", clock), \
+        with patch("logic.VisaWorker.ResourceManager", visa.ResourceManager), patch("logic.AutoCal.time", clock), \
                 patch("logic.AutoCal.asyncio.sleep", sleep):
             await dispatch(action="auth", password="100200")
             self.assertEqual(self.messages[-1]["success"], 1)
@@ -1538,7 +1538,7 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.instrument = _VisaInstrument()
         self.rm.open_resource.return_value = self.instrument
         self.visa = SimpleNamespace(ResourceManager=Mock(return_value=self.rm))
-        patcher = patch.dict(sys.modules, {"pyvisa": self.visa})
+        patcher = patch("logic.VisaWorker.ResourceManager", self.visa.ResourceManager)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1547,7 +1547,7 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.auto._dmm, self.instrument)
         self.assertEqual(self.auto._dmmModel, "DM858")
         self.assertEqual(self.instrument.timeout, 5000)
-        self.visa.ResourceManager.assert_called_once_with("@py")
+        self.visa.ResourceManager.assert_called_once_with()
         self.assertEqual(self.instrument.commands, [])  # Connection needs no configuration writes.
 
     async def test_legacy_idn_is_not_rejected_by_new_model_whitelist(self):

@@ -115,6 +115,15 @@ class Gateway:
     def idle(self):
         return time.monotonic() >= self.clock_guard_until and not self.network_busy and self.fresh() and self.active is False and not self.pending_start and self.phase not in {'stopping', 'fault', 'connecting'}
 
+    def physical_keyboard_allowed(self, client):
+        # Classify the accepted socket's device address, never a URL parameter
+        # or browser claim. Unknown and Wi-Fi connections retain auxiliary input.
+        wired = self.network.get('wired') or {}
+        local = getattr(client.ws, 'local_address', None)
+        return bool(client.role == 'remote' and local and wired.get('available') and
+                    wired.get('configured') and wired.get('mode') == 'direct' and
+                    wired.get('linkUp') and local[0] == str(wired.get('directAddress', '')).split('/')[0])
+
     def state(self, client):
         authorized = (client.id == self.owner) if self.owner else client.role == 'local'
         if self.independent_remote and self.remote_enabled_by and client.role == 'local':
@@ -137,6 +146,7 @@ class Gateway:
             **({'independentRemote': True, 'remoteEnabled': bool(self.remote_enabled_by), 'remoteStopPending': self.remote_stop_pending, 'startPending': bool(self.pending_start)} if self.independent_remote else {}),
             'hardware': dict(self.hardware),
             'networkBusy': self.network_busy,
+            'physicalKeyboardAllowed': self.physical_keyboard_allowed(client),
             **({'network': self.network} if client.role == 'local' else {}),
             **({'uiMirror': False} if self.independent_remote else {'uiMirror': True, 'mirrorEpoch': self.mirror_epoch, 'mirrorSeq': self.ui_seq, 'uiReady': self.ui_ready} if self.ui_mirror else {}),
         }
@@ -897,6 +907,11 @@ class Gateway:
         if path in {'/', '/index.html'} and self.frontend_path:
             try:
                 body = await asyncio.to_thread(Path(self.frontend_path).read_bytes)
+                # Only pages delivered by the device are control clients. Cloud
+                # copies of the identical artifact remain offline previews.
+                if self.ui_mirror:
+                    marker = b'<meta name="relay-entry-mode" content="device">'
+                    body = body.replace(b'<head>', b'<head>' + marker, 1)
                 return Response(200, 'OK', Headers({'Content-Type': 'text/html; charset=utf-8', 'Content-Length': str(len(body)), 'Cache-Control': 'no-store'}), body)
             except OSError:
                 pass

@@ -150,3 +150,32 @@ class IntegratedTests(unittest.IsolatedAsyncioTestCase):
             gateway=IntegratedGateway()
         self.assertIsNone(gateway.config)
         self.assertEqual(gateway.port, 8080)
+
+    async def test_device_html_has_runtime_marker_but_artifact_is_unchanged(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from websockets.datastructures import Headers
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder) / 'index.html'
+            original = b'<!doctype html><html><head><title>Relay</title></head><body></body></html>'
+            page.write_bytes(original)
+            self.gateway.frontend_path = str(page)
+            for path in ['/', '/index.html?tester=203.0.113.9&port=9999']:
+                response = await self.gateway.http_request(None, SimpleNamespace(path=path, headers=Headers()))
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(b'<meta name="relay-entry-mode" content="device">', response.body)
+                self.assertEqual(response.headers['Content-Length'], str(len(response.body)))
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(page.read_bytes(), original)
+
+    async def test_physical_keyboard_requires_the_actual_direct_wired_socket(self):
+        self.gateway.network = {'wired': {'available': True, 'configured': True, 'mode': 'direct',
+            'linkUp': True, 'directAddress': '192.168.60.1/24'}}
+        self.phone.ws.local_address = ('192.168.60.1', 8080)
+        self.assertTrue(self.gateway.state(self.phone)['physicalKeyboardAllowed'])
+        self.phone.ws.local_address = ('192.168.1.50', 8080)
+        self.assertFalse(self.gateway.state(self.phone)['physicalKeyboardAllowed'])
+        self.phone.ws.local_address = ('192.168.60.1', 8080)
+        self.gateway.network['wired']['linkUp'] = False
+        self.assertFalse(self.gateway.state(self.phone)['physicalKeyboardAllowed'])

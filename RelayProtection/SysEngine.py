@@ -4,6 +4,11 @@ import threading
 import time
 import sys
 
+if '--visa-worker' in sys.argv:
+    from logic.VisaWorker import main as visa_worker_main
+    visa_worker_main()
+    raise SystemExit(0)
+
 if '--self-check' in sys.argv:
     # Compiled-artifact verification must never open serial/GPIO or start engines.
     from comms.mobile_control.integrated import IntegratedGateway
