@@ -306,6 +306,12 @@ class CalibrationCompatibilityTests(unittest.TestCase):
                     "connectionSettings": {"type": connection, "i1Terminal": first, "i2Terminal": second},
                     "equationSettings": {"idEquation": "id_sum", "irEquation": "ir_diff_k", "kFactor": 2},
                 }}
+                if connection == "phase-differential":
+                    # A's 3I route needs a valid Yd11 profile to reach the calibration boundary.
+                    params["payload"]["protectionSettings"] = {
+                        "vectorGroupLetter1": "y", "vectorGroupLetter2": "d", "vectorGroupClock": 11,
+                        "phaseCorrection": "y-side", "zeroSequenceCorrection": False,
+                    }
                 api, _ = self._setup(ApiDiffTest, params)
                 physical = (api._prepare_harmonic_point(20, 2) if harmonic else
                             api._prepare_ratio_point(5.5, 2).fault_statics)

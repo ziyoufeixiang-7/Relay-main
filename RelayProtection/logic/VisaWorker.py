@@ -1,6 +1,7 @@
 """Crash-contained VISA RPC. This entry never imports serial/GPIO or the engine."""
 import faulthandler
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -8,9 +9,21 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 ATTRIBUTES = {'timeout', 'read_termination', 'write_termination', 'baud_rate', 'data_bits', 'parity', 'stop_bits'}
 FRAME = 'RELAY_VISA_1:'
+logger = logging.getLogger('AutoCal')
+
+
+class VisaOperationError(RuntimeError):
+    """Keep the driver's exception details across the process boundary."""
+
+    def __init__(self, reply):
+        self.error_code = reply.get('error_code')
+        self.driver_type = reply.get('error_type')
+        self.request_id = reply['id']
+        super().__init__(reply.get('error', 'VISA operation failed'))
 
 
 def usb_resources(root=Path('/sys/bus/usb/devices')):
@@ -38,6 +51,9 @@ class ResourceManager:
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, encoding='utf-8', errors='replace', bufsize=1)
         self.responses = queue.Queue()
+        self._lock = threading.RLock()
+        self._sequence = 0
+        self._last_ok = None
         threading.Thread(target=self._read, daemon=True).start()
 
     @property
@@ -55,10 +71,40 @@ class ResourceManager:
             self.responses.put(None)
 
     def call(self, action, **fields):
+        # Only one outstanding request may consume this pipe's next reply.
+        with self._lock:
+            self._sequence += 1
+            request = {'id': self._sequence, 'action': action, **fields}
+            started = time.monotonic()
+            detail = fields.get('command', fields.get('name', fields.get('resource', '')))
+            logger.debug('VISA tx pid=%d id=%d action=%s detail=%r time=%.3f',
+                         self.process.pid, self._sequence, action, detail, time.time())
+            try:
+                reply = self._exchange(request)
+            except Exception:
+                logger.exception('VISA IPC failure pid=%d id=%d action=%s detail=%r elapsed_ms=%.1f last_ok=%r',
+                                 self.process.pid, self._sequence, action, detail,
+                                 (time.monotonic() - started) * 1000, self._last_ok)
+                raise
+            elapsed = (time.monotonic() - started) * 1000
+            if not reply['ok']:
+                logger.error('VISA error pid=%d id=%d action=%s detail=%r elapsed_ms=%.1f '
+                             'driver_ms=%s type=%s code=%s error=%r last_ok=%r alive=%s',
+                             self.process.pid, self._sequence, action, detail, elapsed,
+                             reply.get('driver_ms'), reply.get('error_type'), reply.get('error_code'),
+                             reply.get('error'), self._last_ok, self.alive)
+                raise VisaOperationError(reply)
+            self._last_ok = (self._sequence, action, detail)
+            logger.debug('VISA rx pid=%d id=%d elapsed_ms=%.1f driver_ms=%s raw=%.160r',
+                         self.process.pid, self._sequence, elapsed, reply.get('driver_ms'), reply.get('value'))
+            return reply.get('value')
+
+    def _exchange(self, request):
+        action = request['action']
         if not self.alive:
             raise RuntimeError(f'VISA worker exited before {action}; exit={self.process.returncode}')
         try:
-            self.process.stdin.write(json.dumps({'action': action, **fields}) + '\n')
+            self.process.stdin.write(json.dumps(request) + '\n')
             self.process.stdin.flush()
             reply = self.responses.get(timeout=25)
         except (OSError, queue.Empty) as exc:
@@ -71,9 +117,11 @@ class ResourceManager:
                 status = 'protocol closed while process still running'
             self.close()
             raise RuntimeError(f'VISA worker exited during {action}; exit={status}; see service journal')
-        if not reply.get('ok'):
-            raise RuntimeError(reply.get('error', 'VISA operation failed'))
-        return reply.get('value')
+        if (not isinstance(reply, dict) or reply.get('id') != request['id']
+                or not isinstance(reply.get('ok'), bool)):
+            self.close()
+            raise RuntimeError(f'Invalid VISA response for {action} id={request["id"]}; worker discarded')
+        return reply
 
     def list_resources(self):
         # Safe sysfs reads only; the fallback enumeration and ALL instrument I/O
@@ -85,12 +133,13 @@ class ResourceManager:
         return Instrument(self)
 
     def close(self):
-        if self.alive:
-            self.process.kill()
-        self.process.wait(timeout=5)
-        for pipe in (self.process.stdin, self.process.stdout):
-            if pipe:
-                pipe.close()
+        with self._lock:
+            if self.alive:
+                self.process.kill()
+            self.process.wait(timeout=5)
+            for pipe in (self.process.stdin, self.process.stdout):
+                if pipe:
+                    pipe.close()
 
 class Instrument:
     def __init__(self, manager):
@@ -119,8 +168,11 @@ def main():
     manager = instrument = None
     try:
         for line in sys.stdin:
+            started = time.monotonic()
+            request_id = None
             try:
                 request = json.loads(line)
+                request_id = request.get('id')
                 action = request['action']
                 # ping is a packaging/IPC check: no import or hardware enumeration.
                 if manager is None and action != 'ping':
@@ -147,7 +199,11 @@ def main():
                     raise ValueError('Invalid VISA worker operation')
                 reply = {'ok': True, 'value': value}
             except Exception as exc:
-                reply = {'ok': False, 'error': str(exc)}
+                code = getattr(exc, 'error_code', None)
+                reply = {'ok': False, 'error': str(exc), 'error_type': type(exc).__name__,
+                         'error_code': int(code) if isinstance(code, int) else None}
+            reply['id'] = request_id
+            reply['driver_ms'] = round((time.monotonic() - started) * 1000, 2)
             protocol.write(FRAME + json.dumps(reply) + '\n')
             protocol.flush()
     finally:

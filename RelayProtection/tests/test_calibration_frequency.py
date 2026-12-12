@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -653,7 +653,7 @@ class _Dm3068(_VisaInstrument):
 
     Native range indices and TRUE/FALSE readiness are from the CHM. READ?
     reproduces the field timeout even with valid Agilent trigger settings.
-    Configuration queries are forbidden; reading readiness is not a gate.
+    Configuration readbacks use the native function names and range indices.
     """
     def __init__(self):
         super().__init__(idn="Rigol Technologies,DM3068,MOCK,01.01.00")
@@ -685,7 +685,8 @@ class _Dm3068(_VisaInstrument):
                     ":MEAS:CURR:AC": (0.0002, 0.002, 0.02, 0.2, 2, 10),
                     ":MEAS:CURR:DC": (0.0002, 0.002, 0.02, 0.2, 2, 10),
                 }
-                self.range = allowed[function][int(value)]
+                self.range_index = int(value)
+                self.range = allowed[function][self.range_index]
             elif command == ":TRIG:SOUR AUTO":
                 self.trigger = "AUTO"
             elif command == ":TRIG:AUTO:HOLD OFF":
@@ -702,12 +703,23 @@ class _Dm3068(_VisaInstrument):
             return self.idn
         if command == ":READ?":
             raise TimeoutError("VI_ERROR_TMO: field Agilent READ? path")
+        if command == "CMDSet?":
+            return self.dialect + "\r\n"
+        if self.dialect == "RIGOL" and command == ":FUNC?":
+            return {"VOLT:AC": "ACV", "VOLT:DC": "DCV",
+                    "CURR:AC": "ACI", "CURR:DC": "DCI"}[self.function]
+        if self.dialect == "RIGOL" and command == f":MEAS:{self.function}:RANG?":
+            return str(self.range_index)
+        if self.dialect == "RIGOL" and command == ":TRIG:SOUR?":
+            return self.trigger
+        if self.dialect == "RIGOL" and command == ":TRIG:AUTO:HOLD?":
+            return "ON" if self.hold else "OFF"
         if self.dialect != "RIGOL" or self.trigger != "AUTO" or self.hold or not self.manual:
             raise AssertionError("Native continuous measurement not configured")
         if command == ":MEAS?":
             return self.ready_responses.pop(0) if self.ready_responses else "TRUE\r\n"
         if command != f":MEAS:{self.function}?":
-            raise AssertionError(f"Configuration must not query/gate on {command}")
+            raise AssertionError(f"Unexpected measurement query {command}")
         return self.reading
 
 
@@ -718,13 +730,14 @@ class Dm3068Tests(unittest.IsolatedAsyncioTestCase):
         self.auto._dmm = _Dm3068()
         self.auto._acceptDmm(self.auto._dmm.idn)
 
-    async def test_configuration_order_and_no_readback_gates(self):
+    async def test_configuration_order_and_native_readbacks(self):
         for dialect in ("RIGOL", "FLUKE", "AGILENT"):
             for ch in (0, 1):
                 for is_ac in (False, True):
                     with self.subTest(dialect=dialect, ch=ch, ac=is_ac):
                         self.auto._dmm.dialect = dialect
                         self.auto._dmm.commands.clear()
+                        self.auto._dmm.queries.clear()
                         command = self.auto._commands(ch, 1, is_ac, 0.5 if ch == 1 else 57.735)
                         self.auto._configureDmm(command, is_ac)
                         writes = self.auto._dmm.commands
@@ -735,6 +748,10 @@ class Dm3068Tests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(":SENS:VOLT:DC:NPLC 20", writes)
                         self.assertNotIn(":SENS:CURR:DC:NPLC 20", writes)
                         read_command = command[0].replace(":FUNC:", ":MEAS:") + "?"
+                        self.assertEqual(self.auto._dmm.queries, [
+                            "CMDSet?", "CMDSet?", ":FUNC?", read_command[:-1] + ":RANG?",
+                            ":TRIG:SOUR?", ":TRIG:AUTO:HOLD?",
+                        ])
                         self.assertEqual(self.auto._parseReadings(self.auto._readDmm(read_command)), [10.0])
                         self.assertNotIn(":READ?", self.auto._dmm.queries)
 
@@ -853,28 +870,138 @@ class Dm3068Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mode=current_shunt", str(error.exception))
         self.assertIn(":MEAS:VOLT:AC 0", str(error.exception))
 
+    async def test_wrong_range_prevents_output_and_retires_worker(self):
+        instrument = self.auto._dmm
+        manager = self.auto._rm = Mock()
+        original = instrument.query
+        instrument.query = lambda cmd: "2" if cmd.endswith(":RANG?") else original(cmd)
+        with self.assertRaisesRegex(RuntimeError, r"config query=:MEAS:VOLT:AC:RANG\? expected=3 got='2'"):
+            await self.auto._measurePoint(0, 1, True, 57.735, self.auto._commands(0, 1, True, 57.735))
+        self.assertNotIn(True, self.amplifier)
+        self.assertTrue(instrument.closed)
+        manager.close.assert_called_once_with()
+        self.assertIsNone(self.auto._rm)
+
+    async def test_larger_valid_range_warns_without_rescaling_voltage(self):
+        instrument = self.auto._dmm
+        original = instrument.query
+        instrument.query = lambda cmd: "4" if cmd.endswith(":RANG?") else original(cmd)
+        with self.assertLogs("AutoCal", level="WARNING") as logs:
+            self.auto._configureDmm(self.auto._commands(0, 1, True, 57.735), True)
+        self.assertIn("larger range=4", logs.output[-1])
+        self.assertEqual(self.auto._parseReadings(self.auto._readDmm(":MEAS:VOLT:AC?")), [10.0])
+
+    async def test_stop_in_command_gap_prevents_value_query(self):
+        self.auto._configureDmm(self.auto._commands(0, 1, True, 57.735), True)
+        self.auto._running = True
+        with patch("logic.AutoCal.time.sleep", side_effect=lambda _: self.auto._stop()):
+            with self.assertRaises(_Stopped):
+                self.auto._readDmm(":MEAS:VOLT:AC?")
+        self.assertEqual(self.auto._dmm.queries[-1], ":MEAS?")
+        self.assertFalse(self.amplifier[-1])
+
+    async def test_ready_backoff_resets_after_success_and_queries_have_gap(self):
+        instrument = self.auto._dmm
+        instrument.ready_responses = ["FALSE", "0", "FALSE", "TRUE", "FALSE", "TRUE"]
+        self.auto._options = {"minSamples": 2}
+        waits = []
+        events = []
+        original = instrument.query
+
+        def query(cmd):
+            events.append(cmd)
+            return original(cmd)
+
+        async def sleep(seconds):
+            waits.append(seconds)
+
+        instrument.query = query
+        clock = SimpleNamespace(monotonic=lambda: sum(waits), sleep=events.append)
+        with patch("logic.AutoCal.time", clock), patch("logic.AutoCal.asyncio.sleep", sleep):
+            result = await self.auto._measurePoint(
+                0, 1, True, 57.735, self.auto._commands(0, 1, True, 57.735),
+                settle_sec=0, sample_sec=0.001,
+            )
+        self.assertEqual(result[2], 2)
+        self.assertEqual(waits, [0.01, 0.2, 0.3, 0.5, 0.3, 0.2, 0.3])
+        self.assertEqual(events[events.index(":MEAS?"):], [
+            ":MEAS?", ":MEAS?", ":MEAS?", ":MEAS?", 0.02, ":MEAS:VOLT:AC?",
+            ":MEAS?", ":MEAS?", 0.02, ":MEAS:VOLT:AC?",
+        ])
+
+    async def test_voltage_timeouts_require_fresh_worker_and_manual_restart(self):
+        before = self.files.path.read_bytes()
+        for channel, failed, phase in ((0, ":MEAS?", "data-ready"), (3, ":MEAS:VOLT:AC?", "value")):
+            with self.subTest(channel=channel):
+                self.messages.clear()
+                self.amplifier.clear()
+                instrument = self.auto._dmm = _Dm3068()
+                old = self.auto._rm = Mock()
+                self.auto._acceptDmm(instrument.idn)
+                original = instrument.query
+                calls = []
+
+                def query(cmd):
+                    calls.append(cmd)
+                    if cmd == failed:
+                        raise RuntimeError("VI_ERROR_TMO (-1073807339)")
+                    return original(cmd)
+
+                instrument.query = query
+                replacement = Mock()
+                replacement.list_resources.return_value = ["USB::FAKE::INSTR"]
+                replacement.open_resource.return_value = fresh = _Dm3068()
+                clock = SimpleNamespace(monotonic=Mock(side_effect=range(1000)), sleep=lambda seconds: None)
+                with patch("logic.VisaWorker.ResourceManager", return_value=replacement) as factory, \
+                        patch("logic.AutoCal.asyncio.sleep", new=AsyncMock()), patch("logic.AutoCal.time", clock):
+                    await self.auto._start({"ch": channel})
+                    self.assertEqual(self.messages[-1]["type"], "calError")
+                    self.assertIn(f"DM3068 {phase} query={failed} failed", self.messages[-1]["msg"])
+                    self.assertIn("VI_ERROR_TMO", self.messages[-1]["msg"])
+                    self.assertEqual(calls.count(failed), 1)
+                    self.assertTrue(instrument.closed)
+                    self.assertFalse(self.amplifier[-1])
+                    self.assertEqual(self.frames[-1], HWCodec.FRAME_SYS_RESET)
+                    self.assertEqual(before, self.files.path.read_bytes())
+                    self.assertIsNone(self.auto._rm)
+                    old.close.assert_called_once_with()
+                    factory.assert_not_called()
+                    self.assertTrue(await self.auto._io(self.auto._connectDmm))
+                    factory.assert_called_once_with()
+                    self.assertEqual(fresh.queries, ["*IDN?"])
+
     async def test_timeout_stops_output_without_repeating_pending_query(self):
         instrument = self.auto._dmm
-        instrument.query = Mock(side_effect=TimeoutError("VI_ERROR_TMO"))
-        with self.assertRaisesRegex(RuntimeError, "DM3068.*VI_ERROR_TMO"):
+        original = instrument.query
+        def timeout(command):
+            if command == ":MEAS?":
+                instrument.queries.append(command)
+                raise TimeoutError("VI_ERROR_TMO")
+            return original(command)
+        instrument.query = timeout
+        with self.assertRaisesRegex(RuntimeError, r"DM3068 data-ready query=:MEAS\?.*VI_ERROR_TMO"):
             await self.auto._measurePoint(
                 1, 1, True, 0.5, self.auto._commands(1, 1, True, 0.5),
                 settle_sec=0, sample_sec=30,
             )
-        instrument.query.assert_called_once_with(":MEAS?")
+        self.assertEqual(instrument.queries.count(":MEAS?"), 1)
+        self.assertNotIn(":MEAS:CURR:AC?", instrument.queries)
         self.assertEqual(self.amplifier, [False, True, False])
         self.assertTrue(instrument.closed)
         self.assertIsNone(self.auto._dmm)
 
     async def test_timeout_discards_point_even_after_five_good_readings(self):
         instrument = self.auto._dmm
-        instrument.query = Mock(side_effect=["TRUE", "0.5"] * 5 + ["TRUE", TimeoutError("VI_ERROR_TMO")])
-        with self.assertRaisesRegex(RuntimeError, "DMM query failed"):
+        original = instrument.query
+        samples = Mock(side_effect=["0.5"] * 5 + [TimeoutError("VI_ERROR_TMO")])
+        instrument.query = lambda cmd: samples() if cmd == ":MEAS:CURR:AC?" else original(cmd)
+        with self.assertRaisesRegex(RuntimeError, r"DMM query failed.*valid=5.*value query=:MEAS:CURR:AC\?"):
             await self.auto._measurePoint(
                 1, 1, True, 0.5, self.auto._commands(1, 1, True, 0.5),
                 settle_sec=0, sample_sec=30,
             )
-        self.assertEqual(instrument.query.call_count, 12)
+        self.assertEqual(samples.call_count, 6)
+        self.assertEqual(instrument.queries.count(":MEAS?"), 6)
         self.assertTrue(instrument.closed)
         self.assertFalse(self.amplifier[-1])
 
@@ -978,7 +1105,7 @@ class Dm3068Tests(unittest.IsolatedAsyncioTestCase):
 
                 def query(command):
                     response = original_query(command)  # Validates dialect/function.
-                    if not command.startswith(":MEAS:"):
+                    if not command.startswith(":MEAS:") or command.endswith(":RANG?"):
                         return response
                     ac = command.endswith(":AC?")
                     amplitude = registers[1 if ac else 0][0]

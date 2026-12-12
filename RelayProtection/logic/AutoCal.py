@@ -23,6 +23,12 @@ class AutoCal:
     # Verified native-command families only: DM30xx is not one SCPI dialect.
     _RIGOL_NATIVE_MODELS = frozenset({"DM3058", "DM3058E", "DM3068"})
     _KEYSIGHT_MODELS = frozenset({"34410A", "34461A"})
+    # Seconds. Host polling is independent of the meter's AUTO trigger delay.
+    _DM3068_SWITCH_WAIT = 0.30
+    _DM3068_CONFIG_WAIT = 1.0
+    _DM3068_COMMAND_GAP = 0.020
+    _DM3068_POLL = 0.30
+    _DM3068_NOT_READY = (0.20, 0.30, 0.50)
     DEFAULT_FREQUENCIES = (
         47, 55, 105, 155, 205, 255, 305, 405, 505, 755, 1000,
         1505, 2005, 2505, 3000,
@@ -176,7 +182,7 @@ class AutoCal:
                 return True
         except Exception as exc:
             failures.append(f"cached {self._dmmResource}: {exc}")
-            self._closeDmm()
+            self._discardFailedSession()
         try:
             from logic.VisaWorker import ResourceManager
             if self._rm is not None and not self._rm.alive:
@@ -238,6 +244,19 @@ class AutoCal:
             self._dmmModel = None
             self._dmmIdn = None
             self._dmmResource = None
+
+    def _discardFailedSession(self):
+        # Called under _dmmLock with the amplifier off. Never repeat a
+        # measurement on a timed-out session or resume a partial point.
+        reset_worker = self._dmmModel == "DM3068"
+        self._closeDmm()
+        if reset_worker and self._rm is not None:
+            manager, self._rm = self._rm, None
+            try:
+                manager.close()
+                logger.info("DM3068 worker retired; next connection requires fresh *IDN?")
+            except Exception:
+                logger.exception("DM3068 worker cleanup failed; manager detached")
 
     def _acceptDmm(self, identification):
         if not identification:
@@ -305,15 +324,50 @@ class AutoCal:
         # RATE:...:AC is documented as a no-op, and native DC S means 100 PLC.
         # Keep these measurement settings unchanged; never query READ? here.
         function = commands[0].removeprefix(":FUNC:")
-        self._dmm.write("CMDSet AGILENT")
-        time.sleep(0.1)  # Allow command-set changes to finish before new syntax.
-        self._dmm.write("SENS:DET:BAND 20" if is_ac else f"SENS:{function}:NPLC 10")
-        self._dmm.write("CMDSet RIGOL")
-        time.sleep(0.1)
+
+        def write(command, wait=self._DM3068_COMMAND_GAP):
+            self._checkStop()
+            try:
+                self._dmm.write(command)
+            except Exception as exc:
+                raise RuntimeError(f"DM3068 config write={command} failed: {exc}") from exc
+            time.sleep(wait)
+
+        def confirm(command, expected, *, max_range=None):
+            actual = self._queryDm3068(command, "config").strip().upper()
+            # Preserve the previous tolerance for a meter selecting a larger
+            # supported range. Never rescale the physical reading by the range.
+            if max_range is not None and actual in {str(i) for i in range(int(expected) + 1, max_range + 1)}:
+                logger.warning("DM3068 %s requested range=%s, using larger range=%s", command, expected, actual)
+            elif actual != expected:
+                raise RuntimeError(f"DM3068 config query={command} expected={expected} got={actual!r}")
+            time.sleep(self._DM3068_COMMAND_GAP)
+
+        write("CMDSet AGILENT", self._DM3068_SWITCH_WAIT)
+        confirm("CMDSet?", "AGILENT")
+        write("SENS:DET:BAND 20" if is_ac else f"SENS:{function}:NPLC 10")
+        write("CMDSet RIGOL", self._DM3068_SWITCH_WAIT)
+        confirm("CMDSet?", "RIGOL")
         for command in (*commands, ":CALC:FUNC NONE", ":TRIG:SOUR AUTO",
-                        ":TRIG:AUTO:HOLD OFF", ":TRIG:AUTO:INTE 0.2"):
-            self._dmm.write(command)
-        time.sleep(0.5)
+                        ":TRIG:AUTO:HOLD OFF"):
+            write(command)
+        write(":TRIG:AUTO:INTE 0.2", self._DM3068_CONFIG_WAIT)
+        # DM3068 programming guide: FUNC? returns ACV/DCV/ACI/DCI, RANG?
+        # returns an index. All confirmations happen before enabling output.
+        voltage = function.startswith("VOLT")
+        confirm(":FUNC?", ("AC" if is_ac else "DC") + ("V" if voltage else "I"))
+        confirm(f":MEAS:{function}:RANG?", commands[-1].split()[-1], max_range=4 if voltage else 5)
+        confirm(":TRIG:SOUR?", "AUTO")
+        confirm(":TRIG:AUTO:HOLD?", "OFF")
+
+    def _queryDm3068(self, command, stage):
+        self._checkStop()
+        started = time.monotonic()
+        try:
+            return self._dmm.query(command)
+        except Exception as exc:
+            elapsed = (time.monotonic() - started) * 1000
+            raise RuntimeError(f"DM3068 {stage} query={command} failed after {elapsed:.1f}ms: {exc}") from exc
 
     def _configureDm3058(self, commands):
         # DM3058/DM3058E guide §§3-24, 3-27, 3-46..48, 3-57..58.
@@ -336,14 +390,20 @@ class AutoCal:
         if self._dmmModel in self._RIGOL_NATIVE_MODELS:
             # In native mode MEAS? returns TRUE/FALSE, NOT a measurement.
             # Poll readiness instead of counting the same cached sample again.
-            try:
-                ready = self._dmm.query(":MEAS?").strip().upper()
-            except Exception as exc:
-                raise RuntimeError(f"{self._dmmModel} :MEAS? data-ready query failed: {exc}") from exc
+            if self._dmmModel == "DM3068":
+                ready = self._queryDm3068(":MEAS?", "data-ready").strip().upper()
+            else:
+                try:
+                    ready = self._dmm.query(":MEAS?").strip().upper()
+                except Exception as exc:
+                    raise RuntimeError(f"{self._dmmModel} :MEAS? data-ready query failed: {exc}") from exc
             if ready in {"FALSE", "0"}:
                 return None
             if ready not in {"TRUE", "1"}:
                 raise ValueError(f"Unexpected {self._dmmModel} :MEAS? data-ready response: {ready!r}")
+            if self._dmmModel == "DM3068":
+                time.sleep(self._DM3068_COMMAND_GAP)
+                return self._queryDm3068(read_command, "value")
         return self._dmm.query(read_command)
 
     @staticmethod
@@ -466,14 +526,26 @@ class AutoCal:
             raise ValueError("minSamples must be an integer >= 2")
         measurement_mode = ("current_shunt" if curr_mode == 0 else "current_direct") if ch in HWConfig.I_CHANNELS else "voltage_direct"
         quantity = "CURR" if measurement_mode == "current_direct" else "VOLT"
+        dm3068 = self._dmmModel == "DM3068"
         read_command = f":MEAS:{quantity}:{'AC' if is_ac else 'DC'}?" if self._dmmModel in self._RIGOL_NATIVE_MODELS else ":READ?"
         context = (f"model={self._dmmModel}, ch={HWConfig.UnmapChannel(ch)}, "
                    f"mode={measurement_mode}, function={'AC' if is_ac else 'DC'}, "
-                   f"config={commands!r}, query={read_command}")
-        logger.info("DMM measurement: %s, requested=%s, frequency=%s", context, amplitude, frequency_hz)
+                   f"config={commands!r}")
+        if not dm3068:
+            context += f", query={read_command}"
+        logger.info("DMM measurement: %s, resource=%r, idn=%r, requested=%s, frequency=%s",
+                    context, self._dmmResource, self._dmmIdn, amplitude, frequency_hz)
         self._setAmplifier(False)
         await self._resetFpga()
-        await self._io(self._configureDmm, commands, is_ac)
+        try:
+            await self._io(self._configureDmm, commands, is_ac)
+        except _Stopped:
+            raise
+        except Exception as exc:
+            if not dm3068:
+                raise
+            await self._io(self._discardFailedSession)
+            raise RuntimeError(f"DMM configuration failed; {context}; {exc}; output disabled") from exc
         self._checkStop()
         frequency = HWConfig.ConvertFreqToReg(frequency_hz) / HWConfig.FREQ
         if calibrated:
@@ -500,6 +572,7 @@ class AutoCal:
         last_raw = None
         last_error = None
         nonpositive_count = 0
+        polls = not_ready = 0
         started = time.monotonic()
         # 20 PLC/auto-zero and USB latency can yield fewer than five readings
         # during the legacy 3 s verify window. Allow bounded time to finish them.
@@ -508,6 +581,8 @@ class AutoCal:
                (len(samples) < minimum and time.monotonic() - started < sample_limit)):
             self._checkStop()
             query_failed = False
+            polls += 1
+            delay = self._DM3068_POLL if dm3068 else 0.2
             try:
                 try:
                     raw = await self._io(self._readDmm, read_command)
@@ -515,6 +590,12 @@ class AutoCal:
                     query_failed = True
                     raise
                 self._checkStop()
+                if dm3068:
+                    if raw is None:
+                        delay = self._DM3068_NOT_READY[not_ready]
+                        not_ready = min(not_ready + 1, len(self._DM3068_NOT_READY) - 1)
+                    else:
+                        not_ready = 0
                 last_raw = str(raw)[:160] if raw is not None else ":MEAS?=FALSE (no new reading)"
                 values = self._parseReadings(raw) if raw is not None else []
                 if impedance is not None:
@@ -523,24 +604,29 @@ class AutoCal:
                     nonpositive_count += sum(value <= 0 for value in values)
                     values = [value for value in values if value > 0]
                 samples.extend(values)
+                if dm3068:
+                    logger.debug("DM3068 ch=%s poll=%d valid=%d raw=%r wait_ms=%.0f",
+                                 details["ch"], polls, len(samples), last_raw, delay * 1000)
                 value = round(values[-1], 6) if values else None
             except _Stopped:
                 raise
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                logger.warning("DMM read error: %s; raw=%r; %s", context, last_raw, last_error)
                 if query_failed and self._dmmModel in self._RIGOL_NATIVE_MODELS | self._KEYSIGHT_MODELS:
                     # A timed-out query may still be pending in the instrument.
                     # Do not pile more queries onto it while current flows.
                     # Discard this point even if earlier readings were valid.
                     self._setAmplifier(False)
-                    await self._io(self._closeDmm)
-                    raise RuntimeError(f"DMM query failed; {context}; {last_error}; "
+                    logger.error("DMM query failed: %s; poll=%d valid=%d previous_raw=%r; %s",
+                                 context, polls, len(samples), last_raw, last_error)
+                    await self._io(self._discardFailedSession)
+                    raise RuntimeError(f"DMM query failed; {context}; valid={len(samples)}; {last_error}; "
                                        "output disabled, VISA session closed") from exc
+                logger.warning("DMM read error: %s; raw=%r; %s", context, last_raw, last_error)
                 value = None
             fraction = min(1.0, (time.monotonic() - started) / sample_sec)
             self._sendStatus(min(99, int(progress_start + progress_span * fraction)), value, **details)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(delay)
         self._setAmplifier(False)
         self._checkStop()
         if len(samples) < minimum:
