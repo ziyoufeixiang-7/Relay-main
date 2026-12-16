@@ -48,8 +48,14 @@ class PowerSwingTest(unittest.TestCase):
         api.onUpdate(3, 20, 520100)
         api.onUpdate(4, 0, 520200)
         api.onDi(9, 534600)
+        api.onDi(8, 535600)
+        api.onDi(9, 540600)
         api.onStop()
         api.onStop()
+        report, = ctrl.reports
+        self.assertTrue(report.pop("faultEnabled"))
+        self.assertEqual(len(report.pop("faultPhasors")), 6)
+        self.assertEqual(report.pop("secondTrip"), dict(tripA=40.5, tripB=None, tripC=None))
         self.assertEqual(ctrl.reports, [dict(id=1, tripA=0, tripB=None, tripC=None,
                                              reclose=34.5, postAccel=None, timeBase="fault",
                                              timeUnit="ms", reason="stopped", completedCycles=0)])
@@ -83,6 +89,8 @@ class PowerSwingTest(unittest.TestCase):
         api.onUpdate(2, 0, 300)
         api.onDi(1, 1300)
         api.onStop()
+        self.assertNotIn("secondTrip", ctrl.reports[0])
+        self.assertFalse(ctrl.reports[0]["faultEnabled"])
         self.assertEqual(ctrl.reports[0]["timeBase"], "swing")
         self.assertEqual(ctrl.reports[0]["timeUnit"], "ms")
         self.assertEqual([ctrl.reports[0]["trip" + ph] for ph in "ABC"], [1, 1, 1])

@@ -82,6 +82,8 @@ class ApiPowerSwingTest(BaseApi):
         self.has_fault = fault is not None
         self.times = dict(id=1, tripA=None, tripB=None, tripC=None, reclose=None, postAccel=None)
         self.open_mask = 0
+        self.reclose_ts = None
+        self.second_trip = dict(tripA=None, tripB=None, tripC=None)
         self.swing_ts = self.fault_ts = self.trip_ts = None
         self.node = None
         self.reason = "stopped"
@@ -224,6 +226,16 @@ class ApiPowerSwingTest(BaseApi):
             if action_ms is None:
                 continue
             roles = ("tripA", "tripB", "tripC") if role == "tripABC" else (role,)
+            # A new rising edge after the reclose contact belongs to stage two.
+            # All reported times use the same fault origin.
+            if self.frontend and self.has_fault and self.reclose_ts is not None and role.startswith("trip"):
+                if hw_ts != self.reclose_ts and elapsed(hw_ts, self.reclose_ts) is not None:
+                    for key in roles:
+                        if self.second_trip[key] is None:
+                            self.second_trip[key] = round(action_ms, 3)
+                continue
+            if self.has_fault and role == "reclose" and self.node == OPEN and self.reclose_ts is None:
+                self.reclose_ts = hw_ts
             for key in roles:
                 if key in self.times and self.times[key] is None:
                     self.times[key] = round(action_ms, 3)
@@ -251,8 +263,13 @@ class ApiPowerSwingTest(BaseApi):
                     "swing" if self.swing_ts is not None else None)
                 completed = self.cycles if self.reason == "completed" else min(
                     self.cycles, min(self.at, self.progress) // self.period)
-                self.ctrl.sendReport(dict(self.times, timeBase=reference, timeUnit="ms",
-                                          reason=self.reason, completedCycles=completed))
+                report = dict(self.times, timeBase=reference, timeUnit="ms",
+                              reason=self.reason, completedCycles=completed, faultEnabled=self.has_fault)
+                if self.has_fault:
+                    report["secondTrip"] = self.second_trip.copy()
+                    voltages, currents = self.model.sample(self.at, True)
+                    report["faultPhasors"] = [dict(re=v.real, im=v.imag) for v in voltages + currents]
+                self.ctrl.sendReport(report)
                 return
             completed = self.cycles if self.reason == "completed" else self.progress // self.period
             self.ctrl.sendReport(dict(reason=self.reason, cycles=completed, initialDi=self.initial_di,

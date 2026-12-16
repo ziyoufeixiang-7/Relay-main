@@ -56,7 +56,7 @@
 发送 `{"cmd":"stop"}` 可人工停止。结束时先发送单条 report，再由引擎发送 stop。启用故障以故障首帧为零点，纯振荡以振荡首帧为零点。仅记录各接点首次有效动作，时间单位 ms，未动作填 null。启动失败通过 error.msg 返回。
 
 ```json
-{"module":"power_swing_test","type":"report","data":{"id":1,"timeBase":"swing","timeUnit":"ms","reason":"completed","completedCycles":5,"tripA":23.1,"tripB":null,"tripC":null,"reclose":null,"postAccel":null}}
+{"module":"power_swing_test","type":"report","data":{"id":1,"faultEnabled":false,"timeBase":"swing","timeUnit":"ms","reason":"completed","completedCycles":5,"tripA":23.1,"tripB":null,"tripC":null,"reclose":null,"postAccel":null}}
 ```
 
 ### 功率振荡报告补充字段
@@ -70,4 +70,14 @@
 | reason | string | completed 振荡完成、faultTimeout 故障超时、tripped 已跳闸、reclosed 已重合闸、stopped 停止 |
 | completedCycles | integer | 已完成的整振荡周期数，故障后不再累计 |
 
-无故障显示跳 A/B/C，有重合闸记录或启用故障时补充 R。阻抗图根据启动时的模型和特性绘制，非实测录波。以母线为原点、CT 指向线路时，端点为 −Zm 和 ZL + Zn，CT 反向时坐标整体取反。锚点是用户选点，不作为动作位置。旧报文缺省 timeBase 时沿用启动时的故障使能设置。
+无故障只显示跳 A/B/C，启用故障时另显示重合 R 和第 2 次跳 A/B/C。阻抗图根据启动时的模型和特性绘制，非实测录波。以母线为原点、CT 指向线路时，端点为 −Zm 和 ZL + Zn，CT 反向时坐标整体取反。锚点是用户选点，不作为动作位置。旧报文缺省 timeBase 时沿用启动时的故障使能设置。
+
+### 故障报告字段
+
+| data 字段 | 类型 | 返回条件与含义 |
+|---|---|---|
+| faultEnabled | boolean | 必填，启动时是否配置故障 |
+| secondTrip | object | 仅配置故障时返回。tripA、tripB、tripC 为重合 R 后各相首次有效新上升沿距故障起点的毫秒数，未捕获为 null。与首次跳闸共用时间基准，不使用 postAccel 替代 |
+| faultPhasors | array | 仅配置故障时返回。依次为 Uka、Ukb、Ukc、Ika、Ikb、Ikc，每项包含 re、im 两个数，单位为 V、A 有效值。由模型按设定故障时刻计算，非实测量。提前停止也可提供模型值，实际是否进入故障以 timeBase 为准 |
+
+第二次跳闸仅统计试验结束前的开入变化，不延长输出或触发第二次故障。兼容旧设备时缺失的时间显示横线。
