@@ -73,7 +73,7 @@ class BaseApi:
         # This release calibrates static experiments only. Sweep APIs use one
         # legacy snapshot for base/reset/wait/deltas, not mixed coefficients.
         keys = getattr(self, "MODULE_KEYS", None) or [getattr(self, "MODULE_KEY", None)]
-        if "slip_test" in keys or "raw_test" in keys:
+        if "slip_test" in keys or "raw_test" in keys or "power_swing_test" in keys:
             return True
         if not isinstance(params, dict):
             return False  # Leave input validation to the experiment API.

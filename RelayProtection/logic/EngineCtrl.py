@@ -102,7 +102,11 @@ class EngineCtrl:
                 self.do = 0
                 self.state = {ch: {} for ch in HWConfig.ACTIVE_CHANNELS}
                 self.nodes = {}
-                self.engine.setDebounce(HWConfig.ConvertDbncToReg(msg.get("params", {}).get("debounce", 20)))
+                debounce = msg.get("params", {}).get("debounce", 20)
+                hardware_debounce = getattr(self.activeApi, "hardware_debounce_ms", None)
+                if hardware_debounce is not None:
+                    debounce = hardware_debounce(debounce)
+                self.engine.setDebounce(HWConfig.ConvertDbncToReg(debounce))
                 self.engine.manualTrig(0x0000)
                 self.running = True
                 self.setAmplifier(True)
