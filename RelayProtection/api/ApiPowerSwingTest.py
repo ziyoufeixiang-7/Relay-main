@@ -246,7 +246,13 @@ class ApiPowerSwingTest(BaseApi):
         if getattr(self, "started", False):
             self.started = False
             if self.frontend:
-                self.ctrl.sendReport(self.times)
+                # Report only a reference actually observed by the engine.
+                reference = ("fault" if self.fault_ts is not None else None) if self.has_fault else (
+                    "swing" if self.swing_ts is not None else None)
+                completed = self.cycles if self.reason == "completed" else min(
+                    self.cycles, min(self.at, self.progress) // self.period)
+                self.ctrl.sendReport(dict(self.times, timeBase=reference, timeUnit="ms",
+                                          reason=self.reason, completedCycles=completed))
                 return
             completed = self.cycles if self.reason == "completed" else self.progress // self.period
             self.ctrl.sendReport(dict(reason=self.reason, cycles=completed, initialDi=self.initial_di,

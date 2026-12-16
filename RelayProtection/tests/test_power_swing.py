@@ -51,7 +51,21 @@ class PowerSwingTest(unittest.TestCase):
         api.onStop()
         api.onStop()
         self.assertEqual(ctrl.reports, [dict(id=1, tripA=0, tripB=None, tripC=None,
-                                             reclose=34.5, postAccel=None)])
+                                             reclose=34.5, postAccel=None, timeBase="fault",
+                                             timeUnit="ms", reason="stopped", completedCycles=0)])
+
+    def test_stop_before_fault_has_no_measurement_origin(self):
+        ctrl = RealCtrl()
+        ctrl.running = True
+        api = ApiPowerSwingTest()
+        api.setup(ctrl, frontend_request())
+        api.onUpdate(2, 0, 100)
+        api.onDi(1, 200)
+        api.onStop()
+        report, = ctrl.reports
+        self.assertIsNone(report["timeBase"])
+        self.assertIsNone(report["tripA"])
+        self.assertEqual(report["completedCycles"], 0)
 
     def test_frontend_manual_swing(self):
         params = frontend_request()
@@ -69,6 +83,8 @@ class PowerSwingTest(unittest.TestCase):
         api.onUpdate(2, 0, 300)
         api.onDi(1, 1300)
         api.onStop()
+        self.assertEqual(ctrl.reports[0]["timeBase"], "swing")
+        self.assertEqual(ctrl.reports[0]["timeUnit"], "ms")
         self.assertEqual([ctrl.reports[0]["trip" + ph] for ph in "ABC"], [1, 1, 1])
 
     def test_frontend_limits_and_kl(self):
