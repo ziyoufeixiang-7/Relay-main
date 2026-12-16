@@ -21,6 +21,10 @@ class VisaIOError(Exception):
     error_code = -1073807339
 class Instrument:
     def query(self, command):
+        if command == 'DISCONNECT':
+            error = OSError(19, 'No such device')
+            error.backend_error_code = -4
+            raise VisaIOError('wrapped') from error
         if command == ':MEAS?':
             if os.environ.get('RELAY_FAKE_DM3068') == '1':
                 return 'TRUE'
@@ -300,6 +304,14 @@ class VisaWorkerTests(unittest.TestCase):
 
     def worker(self):
         manager = ResourceManager(); self.addCleanup(manager.close); return manager
+
+    def test_native_disconnect_survives_wrapped_timeout(self):
+        meter = self.worker().open_resource('USB::FAKE::INSTR')
+        with self.assertRaises(VisaOperationError) as caught:
+            meter.query('DISCONNECT')
+        self.assertEqual(caught.exception.errno, 19)
+        self.assertEqual(caught.exception.backend_error_code, -4)
+        self.assertEqual(caught.exception.error_code, -1073807339)
 
     def test_instrument_protocol_roundtrip(self):
         manager = self.worker()

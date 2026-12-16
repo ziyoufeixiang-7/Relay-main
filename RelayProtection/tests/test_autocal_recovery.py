@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 source = Path(__file__).resolve().parents[1] / 'logic' / 'AutoCal.py'
 tree = ast.parse(source.read_text(encoding='utf-8-sig'))
 auto = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AutoCal')
-names = {'_measurePoint', '_measurePointAttempt', '_isVisaTimeout', '_recoverDm3068'}
+names = {'_checkUsbDisconnect', '_measurePoint', '_measurePointAttempt', '_isVisaTimeout', '_recoverDm3068'}
 auto.body = [n for n in auto.body if isinstance(n, ast.FunctionDef) or isinstance(n, ast.AsyncFunctionDef)]
 auto.body = [n for n in auto.body if n.name in names]
 nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in {'_Stopped', '_PointQueryTimeout'}]

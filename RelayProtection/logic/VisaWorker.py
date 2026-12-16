@@ -22,6 +22,8 @@ class VisaOperationError(RuntimeError):
 
     def __init__(self, reply):
         self.error_code = reply.get('error_code')
+        self.errno = reply.get('errno')
+        self.backend_error_code = reply.get('backend_error_code')
         self.driver_type = reply.get('error_type')
         self.request_id = reply['id']
         super().__init__(reply.get('error', 'VISA operation failed'))
@@ -374,7 +376,7 @@ def _recoverUsb(instrument, context, force_reset=False, *, query_deadline=None, 
             _waitWithin(deadline, 0.05)
         raise TimeoutError('USBTMC clear did not complete')
     except Exception as exc:
-        if in_query:
+        if in_query or getattr(exc, 'errno', None) == 19 or getattr(exc, 'backend_error_code', None) == -4:
             _trace('usb-query-clear-failed', **context, reason=repr(exc))
             raise
         _trace('usb-recover-reset', **context, reason=repr(exc))
@@ -574,8 +576,19 @@ def main():
                     raise ValueError('Invalid VISA worker operation')
                 reply = {'ok': True, 'value': value}
             except Exception as exc:
+                # USB synchronization errors can wrap ENODEV inside a timeout.
+                # Preserve native evidence even when the outer error is VISA.
+                cause, seen = exc, set()
+                native = {}
+                while cause is not None and id(cause) not in seen:
+                    seen.add(id(cause))
+                    for key in ('errno', 'backend_error_code'):
+                        number = getattr(cause, key, None)
+                        if isinstance(number, int):
+                            native[key] = number
+                    cause = cause.__cause__ or cause.__context__
                 code = getattr(exc, 'error_code', None)
-                reply = {'ok': False, 'error': str(exc), 'error_type': type(exc).__name__,
+                reply = {'ok': False, **native, 'error': str(exc), 'error_type': type(exc).__name__,
                          'error_code': int(code) if isinstance(code, int) else None}
             reply['id'] = request_id
             reply['driver_ms'] = round((time.monotonic() - started) * 1000, 2)

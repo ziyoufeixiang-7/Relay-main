@@ -59,6 +59,7 @@ class AutoCal:
         self._dmmModel = None
         self._dmmIdn = None
         self._dmmResource = None
+        self._disconnectedUsb = None
         self._dmmLock = asyncio.Lock()
         self._options = {}
 
@@ -180,6 +181,14 @@ class AutoCal:
         Model-specific SCPI configuration is a separate measurement step.
         """
         resource = pinned_resource or self._options.get("visaResource")
+        # Only a new user-initiated run may re-arm after a disconnect.
+        # Never fall through to another meter while the original is absent.
+        expected = None
+        if self._disconnectedUsb:
+            previous, expected = self._disconnectedUsb
+            if resource and resource != previous:
+                raise RuntimeError("Reconnect the original DM3068 before restarting calibration")
+            resource = previous
         failures = []
         if self._dmm and resource and resource != self._dmmResource:
             self._closeDmm()
@@ -228,7 +237,12 @@ class AutoCal:
                         instrument.write_termination = "\r\n"
                     identification = instrument.query("*IDN?").strip()
                     logger.info("DMM %s *IDN?: %r", resource, identification)
+                    if expected is not None:
+                        fields = identification.split(",")
+                        if identification != expected or len(fields) < 3 or not fields[2].strip(' "'):
+                            raise RuntimeError("DM3068 identity mismatch after USB disconnect")
                     self._acceptDmm(identification)
+                    self._disconnectedUsb = None
                     self._dmm = instrument
                     self._dmmResource = resource
                     logger.info("Connected DMM: %s", identification)
@@ -495,8 +509,13 @@ class AutoCal:
         except Exception:
             logger.exception("Failed to reset FPGA after calibration")
         finally:
-            self._running = False
-            self._stop_flag = False
+            try:
+                # Never carry a DM3068 USB handle into the next channel.
+                if self._dmmModel == "DM3068" and (self._dmmResource or "").upper().startswith("USB"):
+                    await self._io(self._discardFailedSession)
+            finally:
+                self._running = False
+                self._stop_flag = False
 
     async def _start(self, msg, *, _reserved_ch=None):
         ch = self._begin(msg) if _reserved_ch is None else _reserved_ch
@@ -563,6 +582,24 @@ class AutoCal:
                 logger.warning("DM3068 retrying entire point attempt=%d; old samples discarded",
                                attempt + 2)
 
+    def _checkUsbDisconnect(self, exc, context):
+        if not (self._dmmResource or "").upper().startswith("USB"):
+            return
+        cause, seen = exc, set()
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            # Linux ENODEV, libusb NO_DEVICE or VISA connection lost.
+            if (getattr(cause, "errno", None) == 19
+                    or getattr(cause, "backend_error_code", None) == -4
+                    or getattr(cause, "error_code", None) == -1073807194):
+                self._disconnectedUsb = (self._dmmResource, self._dmmIdn)
+                logger.error("DM3068 disconnected resource=%r idn=%r %s: %s",
+                             self._dmmResource, self._dmmIdn, context, exc)
+                raise RuntimeError(
+                    f"DM3068 USB disconnected; {context}; {exc}; output disabled, point discarded. "
+                    "Reconnect the same meter and restart this channel.") from exc
+            cause = cause.__cause__
+
     @staticmethod
     def _isVisaTimeout(exc):
         seen = set()
@@ -607,7 +644,8 @@ class AutoCal:
                     return
             except _Stopped:
                 raise
-            except Exception:
+            except Exception as exc:
+                self._checkUsbDisconnect(exc, "USB recovery")
                 logger.warning("DM3068 USB transport recovery failed", exc_info=True)
         self._checkStop()
         self._discardFailedSession()
@@ -652,6 +690,7 @@ class AutoCal:
         except Exception as exc:
             if not dm3068:
                 raise
+            self._checkUsbDisconnect(exc, context)
             if self._isVisaTimeout(exc):
                 raise _PointQueryTimeout(
                     f"DMM configuration timeout; {context}; {exc}; "
@@ -731,6 +770,8 @@ class AutoCal:
                     self._setAmplifier(False)
                     logger.error("DMM query failed: %s; poll=%d valid=%d previous_raw=%r; %s",
                                  context, polls, len(samples), last_raw, last_error)
+                    if dm3068:
+                        self._checkUsbDisconnect(exc, f"{context}; target={target}; valid={len(samples)}")
                     if dm3068 and self._isVisaTimeout(exc):
                         raise _PointQueryTimeout(
                             f"DMM query timeout; {context}; valid={len(samples)}; "

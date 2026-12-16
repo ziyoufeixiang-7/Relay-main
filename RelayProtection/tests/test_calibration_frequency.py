@@ -730,6 +730,50 @@ class Dm3068Tests(unittest.IsolatedAsyncioTestCase):
         self.auto._dmm = _Dm3068()
         self.auto._acceptDmm(self.auto._dmm.idn)
 
+    async def test_second_channel_usb_disconnect_requires_explicit_same_meter_restart(self):
+        from logic.VisaWorker import VisaOperationError
+        resource = "USB0::0x1AB1::0x0C94::MOCK::0::INSTR"
+        first = self.auto._dmm
+        self.auto._dmmResource = resource
+        old = self.auto._rm = Mock()
+        await self.auto._finish()
+        self.assertTrue(first.closed)
+        old.close.assert_called_once()
+        self.assertIsNone(self.auto._rm)
+        second, wrong, original = _Dm3068(), _Dm3068(), _Dm3068()
+        wrong.idn = wrong.idn.replace("MOCK", "OTHER")
+        manager = Mock()
+        manager.list_resources.return_value = [resource]
+        manager.open_resource.side_effect = [second, wrong, original]
+        query = second.query
+        def disconnect(command):
+            if command == ":MEAS?":
+                raise VisaOperationError(dict(id=7, errno=19, error_code=-1073807339,
+                                              error="No such device"))
+            return query(command)
+        second.query = disconnect
+        before = self.files.path.read_bytes()
+        async def run(ch, mode):
+            await self.auto._measurePoint(ch, mode, False, 100,
+                self.auto._commands(ch, mode, False, 100), settle_sec=0)
+        with patch("logic.VisaWorker.ResourceManager", return_value=manager), \
+                patch.object(self.auto, "_runCalibration", run), \
+                patch.object(self.auto, "_recoverDm3068") as recover:
+            await self.auto._start({"ch": 3, "currMode": 1})
+            self.assertIn("USB disconnected", self.messages[-1]["msg"])
+            self.assertFalse(self.amplifier[-1])
+            self.assertTrue(second.closed)
+            self.assertEqual(self.files.path.read_bytes(), before)
+            recover.assert_not_called()
+            manager.open_resource.assert_called_once_with(resource)
+            with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                await self.auto._io(self.auto._connectDmm)
+            self.assertTrue(wrong.closed)
+            self.assertTrue(await self.auto._io(self.auto._connectDmm))
+            self.assertIs(self.auto._dmm, original)
+            manager.list_resources.assert_called_once()
+            self.assertIsNone(self.auto._disconnectedUsb)
+
     async def test_configuration_order_and_native_readbacks(self):
         for dialect in ("RIGOL", "FLUKE", "AGILENT"):
             for ch in (0, 1):
