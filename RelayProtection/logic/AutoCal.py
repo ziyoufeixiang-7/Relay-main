@@ -26,7 +26,9 @@ class _PointQueryTimeout(RuntimeError):
 class AutoCal:
     # Verified native-command families only: DM30xx is not one SCPI dialect.
     _RIGOL_NATIVE_MODELS = frozenset({"DM3058", "DM3058E", "DM3068"})
-    _KEYSIGHT_MODELS = frozenset({"34410A", "34461A"})
+    _KEYSIGHT_MODELS = frozenset({"34401A", "34410A", "34461A"})
+    _FLUKE_MODELS = frozenset({"8845A", "8846A"})
+    _CONF_READ_MODELS = _KEYSIGHT_MODELS | _FLUKE_MODELS
     # Seconds. Host polling is independent of the meter's AUTO trigger delay.
     _DM3068_SWITCH_WAIT = 0.30
     _DM3068_CONFIG_WAIT = 1.0
@@ -278,8 +280,12 @@ class AutoCal:
         self._dmmModel = model if "RIGOL" in fields[0] and model in self._RIGOL_NATIVE_MODELS | {"DM858", "DM858E"} else None
         if model in self._KEYSIGHT_MODELS and any(brand in fields[0] for brand in ("AGILENT", "KEYSIGHT")):
             self._dmmModel = model
+        if model == "34401A" and fields[0] in {"HEWLETT-PACKARD", "HP"}:
+            self._dmmModel = model
+        if model in self._FLUKE_MODELS and fields[0] in {"FLUKE", "FLUKE CORPORATION"}:
+            self._dmmModel = model
         if self._dmmModel is None:
-            logger.warning("DMM identification %r uses legacy SCPI configuration; frequency calibration requires DM858/DM858E/DM3058/DM3058E/DM3068/34410A/34461A",
+            logger.warning("DMM identification %r uses legacy SCPI configuration; frequency calibration requires DM858/DM858E/DM3058/DM3058E/DM3068/34401A/34410A/34461A/8845A/8846A",
                            identification)
 
     def _configureDmm(self, commands, is_ac):
@@ -292,8 +298,8 @@ class AutoCal:
         if self._dmmModel in {"DM3058", "DM3058E"}:
             self._configureDm3058(commands)
             return
-        if self._dmmModel in self._KEYSIGHT_MODELS:
-            self._configure34410a(commands, is_ac)
+        if self._dmmModel in self._CONF_READ_MODELS:
+            self._configureConfRead(commands, is_ac)
             return
         for command in commands:
             if self._dmmModel == "DM858" and command.startswith(":CONF:CURR:") and command.endswith(" 3"):
@@ -305,7 +311,7 @@ class AutoCal:
             self._dmm.write(f"{function}:NPLC {nplc}")
         time.sleep(0.5)  # VISA worker only; stop handling stays responsive.
 
-    def _configure34410a(self, commands, is_ac):
+    def _configureConfRead(self, commands, is_ac):
         # Shared 34410A/34461A native SCPI; retain the 34410A's proven writes.
         # 34461A CONF:CURR with a range <= 3 A also selects its 3 A terminals.
         # Its separate 10 A input is deliberately not selected by this workflow.
@@ -315,7 +321,8 @@ class AutoCal:
         for command in commands:
             self._dmm.write(command)
         function = commands[0].split()[0].replace(":CONF:", ":SENS:")
-        # Both support per-function AC bandwidth and 10, not 20 PLC.
+        if is_ac and self._dmmModel == "34401A":
+            function = ":DET"  # 34401A has one shared AC detector filter.
         self._dmm.write(f"{function}:BAND 20" if is_ac else f"{function}:NPLC 10")
         for command in (":TRIG:SOUR IMM", ":TRIG:COUN 1", ":SAMP:COUN 1", ":TRIG:DEL:AUTO ON"):
             self._dmm.write(command)
@@ -715,7 +722,7 @@ class AutoCal:
                 raise
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                if query_failed and self._dmmModel in self._RIGOL_NATIVE_MODELS | self._KEYSIGHT_MODELS:
+                if query_failed and self._dmmModel in self._RIGOL_NATIVE_MODELS | self._CONF_READ_MODELS:
                     # A timed-out query may still be pending in the instrument.
                     # Do not pile more queries onto it while current flows.
                     # Discard this point even if earlier readings were valid.
@@ -748,7 +755,7 @@ class AutoCal:
 
     def _commands(self, ch, curr_mode, is_ac, amplitude, frequency_hz=50.0):
         suffix = "AC" if is_ac else "DC"
-        if self._dmmModel in self._KEYSIGHT_MODELS and ch in HWConfig.I_CHANNELS and curr_mode != 0 and abs(amplitude) > 3:
+        if self._dmmModel in self._CONF_READ_MODELS and ch in HWConfig.I_CHANNELS and curr_mode != 0 and abs(amplitude) > 3:
             raise ValueError(f"{self._dmmModel} direct-current measurement is limited to 3 A (RMS for AC)")
         if self._dmmModel in self._RIGOL_NATIVE_MODELS:
             # DM3058/E and DM3068 native MEAS parameters are indices, NOT V/A.
@@ -778,6 +785,11 @@ class AutoCal:
                 if selected is None:
                     raise ValueError("Shunt voltage exceeds multimeter range")
                 return [f":CONF:VOLT:{suffix} {selected}"]
+            # Keep every Fluke point on the 10 A input, including zero.
+            if self._dmmModel in self._FLUKE_MODELS:
+                return [f":CONF:CURR:{suffix} 3"]
+            if self._dmmModel == "34401A":
+                return [f":CONF:CURR:{suffix} {1 if abs(amplitude) <= 1 else 3}"]
             if not is_ac and amplitude == 0:
                 return [":CONF:CURR:DC 0.1"]  # Retain legacy zero-offset resolution.
             high_range = 10 if self._dmmModel == "DM858" else 3
@@ -849,13 +861,13 @@ class AutoCal:
         return quantized
 
     def _frequencyOptions(self, ch, curr_mode):
-        if self._dmmModel not in self._RIGOL_NATIVE_MODELS | self._KEYSIGHT_MODELS | {"DM858", "DM858E"}:
-            raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068 or Agilent/Keysight 34410A/34461A; connected *IDN?={self._dmmIdn!r}")
+        if self._dmmModel not in self._RIGOL_NATIVE_MODELS | self._CONF_READ_MODELS | {"DM858", "DM858E"}:
+            raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068, Agilent/Keysight 34401A/34410A/34461A or Fluke 8845A/8846A; connected *IDN?={self._dmmIdn!r}")
         amplitude = Calibration._number(self._options.get("referenceRms", 0.5 if ch in HWConfig.I_CHANNELS else 57.735), "referenceRms")
         if amplitude <= 0:
             raise ValueError("referenceRms must be positive")
         if ch in HWConfig.I_CHANNELS and curr_mode != 0:
-            maximum = 3 if self._dmmModel in self._KEYSIGHT_MODELS | {"DM858E"} else 7
+            maximum = 3 if self._dmmModel in self._CONF_READ_MODELS | {"DM858E"} else 7
             if amplitude > maximum:
                 raise ValueError(f"Automatic direct-current measurement is limited to {maximum} A RMS")
         settle = Calibration._number(self._options.get("settleMs", 5000), "settleMs") / 1000

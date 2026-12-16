@@ -1,4 +1,4 @@
-"""Calibration mathematics and simulated RIGOL/34410A/34461A I/O; no hardware."""
+"""Calibration mathematics and simulated RIGOL/Agilent/Keysight/Fluke I/O; no hardware."""
 import asyncio
 import copy
 import json
@@ -1734,7 +1734,7 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.auto._dmmModel, "34410A")
                 self.assertEqual(self.instrument.commands, [])
                 self.assertEqual(self.auto._frequencyOptions(1, 1)[0], 0.5)
-        self.instrument.idn = "Agilent Technologies,34401A,MOCK,1.0"
+        self.instrument.idn = "Agilent Technologies,34405A,MOCK,1.0"
         self.assertTrue(await self.auto._io(self.auto._connectDmm))
         self.assertIsNone(self.auto._dmmModel)
 
@@ -1746,10 +1746,37 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.auto._dmmModel, "34461A")
                 self.assertEqual(self.instrument.commands, [])
                 self.assertEqual(self.auto._frequencyOptions(1, 1)[0], 0.5)
-        for model in ("34465A", "34401A", "DM34461A"):
+        for model in ("34465A", "34405A", "DM34461A"):
             self.instrument.idn = f"Keysight Technologies,{model},MOCK,1.0"
             self.assertTrue(await self.auto._io(self.auto._connectDmm))
             self.assertIsNone(self.auto._dmmModel)  # Do not infer support for other products.
+
+    async def test_legacy_agilent_and_fluke_scpi(self):
+        for brand, model in (("HEWLETT-PACKARD", "34401A"), ("Agilent Technologies", "34401A"),
+                             ("Fluke", "8845A"), ("FLUKE CORPORATION", "8846A")):
+            with self.subTest(model=model, brand=brand), patch("time.sleep"):
+                self.instrument.idn = f"{brand}, {model}, MOCK, 1.0"
+                self.assertTrue(await self.auto._io(self.auto._connectDmm))
+                self.assertEqual(self.auto._dmmModel, model)
+                self.assertEqual(self.auto._frequencyOptions(1, 1)[0], 0.5)
+                for ac, value in ((True, 0.5), (False, 0), (False, -2)):
+                    commands = self.auto._commands(1, 1, ac, value)
+                    scale = 1 if model == "34401A" and abs(value) <= 1 else 3
+                    mode = "AC" if ac else "DC"
+                    self.assertEqual(commands, [f":CONF:CURR:{mode} {scale}"])
+                    self.auto._configureDmm(commands, ac)
+                    band = ":DET:BAND 20" if model == "34401A" else ":SENS:CURR:AC:BAND 20"
+                    self.assertEqual(self.instrument.commands[-5], band if ac else ":SENS:CURR:DC:NPLC 10")
+                self.assertEqual(self.auto._commands(0, 1, True, 57.735), [":CONF:VOLT:AC 100"])
+                with self.assertRaises(ValueError):
+                    self.auto._commands(1, 1, True, 3.01)
+                self.auto._options = {"referenceRms": 3.01}
+                with self.assertRaises(ValueError):
+                    self.auto._frequencyOptions(1, 1)
+                self.auto._options = {}
+        for identity in ("Fluke,45", "Agilent,8846A", "Fluke,34401A"):
+            self.auto._acceptDmm(identity)
+            self.assertIsNone(self.auto._dmmModel)
 
     async def test_dm3068_serial_idn_uses_crlf_before_identification(self):
         self.auto._options = {"visaResource": "ASRL/dev/ttyUSB0::INSTR"}
