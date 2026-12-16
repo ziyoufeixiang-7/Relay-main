@@ -33,12 +33,28 @@ class Instrument:
     def close(self): pass
 class ResourceManager:
     def __init__(self, backend): assert backend == '@py'
-    def list_resources(self):
+    @staticmethod
+    def list_resources():
+        marker = os.environ.get('RELAY_TEST_CRASH_ONCE')
+        if marker and not os.path.exists(marker):
+            open(marker, 'w').close()
+            os._exit(139)
         if os.environ.get('RELAY_FAKE_VISA_CRASH') == '1': os._exit(139)
         os.write(1, b'Native discovery diagnostic, not JSON' + bytes([10]))
         return ['USB::FAKE::INSTR']
     def open_resource(self, resource): return Instrument()
     def close(self): pass
+import sys, types
+class Session:
+    @staticmethod
+    def iter_valid_session_classes():
+        for bus in ('usb', 'tcpip'):
+            if bus == 'tcpip' and os.environ.get('FAKE_LAN') != '1':
+                continue
+            backend = ResourceManager if bus == 'usb' else types.SimpleNamespace(
+                list_resources=lambda: ['TCPIP0::mock::INSTR'])
+            yield (types.SimpleNamespace(name=bus), 'INSTR'), backend
+sys.modules['pyvisa_py'] = sys.modules['pyvisa_py.sessions'] = sys.modules[__name__]
 """
 class VisaWorkerTests(unittest.TestCase):
     def query_fixture(self, replies):
@@ -295,6 +311,27 @@ class VisaWorkerTests(unittest.TestCase):
         self.assertEqual(dmm.read(), 'LATE RESPONSE')
         dmm.close()
 
+    def test_delayed_usb_avoids_native_discovery(self):
+        resources = ['USB0::0x1AB1::0x0C94::DM3068::0::INSTR']
+        manager = self.worker()
+        with patch('logic.VisaWorker.usb_resources', side_effect=[[], [], resources]), \
+                patch('logic.VisaWorker.ResourceManager', side_effect=AssertionError), patch('time.sleep'):
+            self.assertEqual(manager.list_resources(), resources)
+
+    def test_native_discovery_recovers_on_second_process(self):
+        marker = str(Path(self.folder.name, 'crashed'))
+        with patch.dict(os.environ, {'RELAY_TEST_CRASH_ONCE': marker}), patch('time.sleep'):
+            manager = self.worker()
+            self.assertEqual(manager.list_resources(), ['USB::FAKE::INSTR'])
+            self.assertTrue(Path(marker).exists())
+            self.assertTrue(manager.alive)
+
+    def test_native_crash_keeps_other_buses_and_measurement_worker(self):
+        with patch.dict(os.environ, {'RELAY_FAKE_VISA_CRASH': '1', 'FAKE_LAN': '1'}), patch('time.sleep'):
+            manager = self.worker()
+            self.assertEqual(manager.list_resources(), ['TCPIP0::mock::INSTR'])
+            self.assertEqual(manager.call('ping'), 'pong')
+
     def test_native_driver_exit_is_an_error_in_parent_not_a_parent_crash(self):
         with patch.dict(os.environ, {'RELAY_FAKE_VISA_CRASH': '1'}):
             manager = self.worker()
@@ -370,7 +407,7 @@ class VisaWorkerTests(unittest.TestCase):
     def test_sysengine_worker_entry_does_not_import_hardware(self):
         engine = Path(__file__).resolve().parents[1] / 'SysEngine.py'
         response = subprocess.run([sys.executable, str(engine), '--visa-worker'],
-            input=json.dumps({'action':'list'})+'\n', capture_output=True, text=True, timeout=10)
+            input=json.dumps({'action':'list', 'bus':'usb'})+'\n', capture_output=True, text=True, timeout=10)
         self.assertEqual(response.returncode, 0, response.stderr)
         self.assertTrue(response.stdout.startswith(FRAME))
         self.assertEqual(json.loads(response.stdout[len(FRAME):])['value'], ['USB::FAKE::INSTR'])

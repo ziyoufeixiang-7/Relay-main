@@ -110,7 +110,7 @@ class ResourceManager:
             self.process.stdin.flush()
             # A native operation (including clear_halt) may ignore its timeout.
             # Never leave output waiting for the general 25 s IPC watchdog.
-            reply = self.responses.get(timeout=5 if request.get('dm3068_usb') else 25)
+            reply = self.responses.get(timeout=5 if request.get('dm3068_usb') or action == 'list' else 25)
         except (OSError, queue.Empty) as exc:
             if isinstance(exc, queue.Empty) and request.get('dm3068_usb'):
                 # Prevent reuse immediately. Let AutoCal turn output off before
@@ -134,9 +134,42 @@ class ResourceManager:
         return reply
 
     def list_resources(self):
-        # Safe sysfs reads only; the fallback enumeration and ALL instrument I/O
-        # take place in the isolated child process.
-        return usb_resources() or self.call('list')
+        # sysfs descriptors and the serial number can appear at different
+        # times during USB re-enumeration. Never scan unrelated buses first.
+        for delay in (0, 0.2, 0.4, 0.8):
+            if delay:
+                time.sleep(delay)
+            usb = usb_resources()
+            if usb:
+                return usb
+
+        # A native discovery crash must not kill the measurement worker or
+        # discard resources already found by another backend.
+        found, errors = [], []
+        for bus in ('usb', 'gpib', 'asrl', 'tcpip'):
+            if bus == 'gpib' and sys.platform.startswith('linux') and not any(Path('/dev').glob('gpib*')):
+                continue  # linux-gpib has no local board to probe
+            for attempt in range(2):
+                probe = ResourceManager()
+                try:
+                    found.extend(probe.call('list', bus=bus))
+                    break
+                except RuntimeError as exc:
+                    logger.warning('VISA discovery failed on %s: %s', bus, exc)
+                    if attempt or probe.alive or probe.process.returncode not in (-11, 139):
+                        errors.append(f'{bus}: {exc}')
+                        break
+                    # Retry a native crash once in a fresh process, never
+                    # replay a measurement, configuration or output command.
+                    time.sleep(0.2)
+                finally:
+                    probe.close()
+            usb = usb_resources()
+            if usb:
+                return usb
+        if not found and errors:
+            raise RuntimeError('No VISA instruments found. Discovery errors: ' + '; '.join(errors))
+        return list(dict.fromkeys(found))
 
     def open_resource(self, resource):
         dm3068_usb = self.call('open', resource=resource)
@@ -506,7 +539,14 @@ def main():
                 if action == 'ping':
                     value = 'pong'
                 elif action == 'list':
-                    value = manager.list_resources()
+                    # PyVISA's query filter runs AFTER all native drivers
+                    # have been scanned. Select the INSTR backend up front.
+                    from pyvisa_py.sessions import Session
+                    bus = request['bus']
+                    value = [name for (interface, kind), backend in Session.iter_valid_session_classes()
+                             if interface.name == bus and kind == 'INSTR'
+                             for name in backend.list_resources()
+                             if name.upper().endswith('::INSTR')]
                 elif action == 'open':
                     instrument = manager.open_resource(request['resource'])
                     _installTransportTrace(instrument, trace_context)
