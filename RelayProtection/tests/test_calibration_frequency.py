@@ -1630,6 +1630,17 @@ class Keysight34461aTests(unittest.IsolatedAsyncioTestCase):
         self.auto._dmm = _Keysight34461a()
         self.auto._acceptDmm(self.auto._dmm.idn)
 
+    async def test_additional_six_and_half_digit_models(self):
+        for model, meter in (("34411A", _Agilent34410a), ("L4411A", _Agilent34410a),
+                             ("34460A", _Keysight34461a), ("34465A", _Keysight34461a)):
+            for brand in ("Agilent", "Keysight"):
+                with self.subTest(model=model, brand=brand):
+                    self.auto._dmm = meter()
+                    self.auto._acceptDmm(f"{brand} Technologies,{model},MOCK,1.0")
+                    self.assertEqual(self.auto._dmmModel, model)
+                    await Agilent34410aTests.test_all_legacy_points_configure_without_readback_gates(self)
+                    await Agilent34410aTests.test_three_amp_limit_applies_only_to_direct_current(self)
+
     async def test_all_points_use_documented_settings_and_select_three_amp_terminals(self):
         await Agilent34410aTests.test_all_legacy_points_configure_without_readback_gates(self)
         self.assertEqual(self.auto._dmm.terminals, {"CURR:AC": 3, "CURR:DC": 3})
@@ -1746,7 +1757,7 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.auto._dmmModel, "34461A")
                 self.assertEqual(self.instrument.commands, [])
                 self.assertEqual(self.auto._frequencyOptions(1, 1)[0], 0.5)
-        for model in ("34465A", "34405A", "DM34461A"):
+        for model in ("34470A", "34405A", "DM34461A", "34411B"):
             self.instrument.idn = f"Keysight Technologies,{model},MOCK,1.0"
             self.assertTrue(await self.auto._io(self.auto._connectDmm))
             self.assertIsNone(self.auto._dmmModel)  # Do not infer support for other products.

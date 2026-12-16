@@ -26,7 +26,9 @@ class _PointQueryTimeout(RuntimeError):
 class AutoCal:
     # Verified native-command families only: DM30xx is not one SCPI dialect.
     _RIGOL_NATIVE_MODELS = frozenset({"DM3058", "DM3058E", "DM3068"})
-    _KEYSIGHT_MODELS = frozenset({"34401A", "34410A", "34461A"})
+    _AGILENT_3441X = frozenset({"34410A", "34411A", "L4411A"})
+    _TRUEVOLT_6_5 = frozenset({"34460A", "34461A", "34465A"})
+    _KEYSIGHT_MODELS = _AGILENT_3441X | _TRUEVOLT_6_5 | {"34401A"}
     _FLUKE_MODELS = frozenset({"8845A", "8846A"})
     _CONF_READ_MODELS = _KEYSIGHT_MODELS | _FLUKE_MODELS
     # Seconds. Host polling is independent of the meter's AUTO trigger delay.
@@ -285,7 +287,7 @@ class AutoCal:
         if model in self._FLUKE_MODELS and fields[0] in {"FLUKE", "FLUKE CORPORATION"}:
             self._dmmModel = model
         if self._dmmModel is None:
-            logger.warning("DMM identification %r uses legacy SCPI configuration; frequency calibration requires DM858/DM858E/DM3058/DM3058E/DM3068/34401A/34410A/34461A/8845A/8846A",
+            logger.warning("DMM identification %r uses legacy SCPI configuration; frequency calibration requires DM858/DM858E/DM3058/DM3058E/DM3068/34401A/34410A/34411A/L4411A/34460A/34461A/34465A/8845A/8846A",
                            identification)
 
     def _configureDmm(self, commands, is_ac):
@@ -312,8 +314,8 @@ class AutoCal:
         time.sleep(0.5)  # VISA worker only; stop handling stays responsive.
 
     def _configureConfRead(self, commands, is_ac):
-        # Shared 34410A/34461A native SCPI; retain the 34410A's proven writes.
-        # 34461A CONF:CURR with a range <= 3 A also selects its 3 A terminals.
+        # Shared SCPI configuration for 3441x, L4411A and six-and-a-half digit Truevolt.
+        # Truevolt CONF:CURR with a range <= 3 A also selects its 3 A terminals.
         # Its separate 10 A input is deliberately not selected by this workflow.
         # Unlike DM3068, these meters use CONF + READ? without CMDSet.
         self._dmm.write_termination = "\n"
@@ -862,7 +864,7 @@ class AutoCal:
 
     def _frequencyOptions(self, ch, curr_mode):
         if self._dmmModel not in self._RIGOL_NATIVE_MODELS | self._CONF_READ_MODELS | {"DM858", "DM858E"}:
-            raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068, Agilent/Keysight 34401A/34410A/34461A or Fluke 8845A/8846A; connected *IDN?={self._dmmIdn!r}")
+            raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068, Agilent/Keysight 34401A/34410A/34411A/L4411A/34460A/34461A/34465A or Fluke 8845A/8846A; connected *IDN?={self._dmmIdn!r}")
         amplitude = Calibration._number(self._options.get("referenceRms", 0.5 if ch in HWConfig.I_CHANNELS else 57.735), "referenceRms")
         if amplitude <= 0:
             raise ValueError("referenceRms must be positive")
