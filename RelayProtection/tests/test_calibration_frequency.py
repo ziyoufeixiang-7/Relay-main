@@ -772,7 +772,7 @@ class Dm3068Tests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.auto._io(self.auto._connectDmm))
             self.assertIs(self.auto._dmm, original)
             manager.list_resources.assert_called_once()
-            self.assertIsNone(self.auto._disconnectedUsb)
+            self.assertIsNone(self.auto._requiredMeter)
 
     async def test_configuration_order_and_native_readbacks(self):
         for dialect in ("RIGOL", "FLUKE", "AGILENT"):
@@ -1593,6 +1593,12 @@ class Agilent34410aTests(unittest.IsolatedAsyncioTestCase):
             paths = list(self.files.path.parent.glob("calibration*.json"))
             saved = {path: path.read_bytes() for path in paths}
             self.messages.clear()
+            self.assertTrue(instrument.closed)
+            self.assertIsNone(self.auto._rm)
+            instrument = type(instrument)()
+            original_query = instrument.query
+            instrument.query = query
+            rm.open_resource.return_value = instrument
             await dispatch(action="verify", **options)
         self.assertFalse(any(msg.get("type") == "calError" for msg in self.messages), self.messages)
         reports = [msg for msg in self.messages if msg.get("type") == "verifyPoint"]
@@ -1604,7 +1610,10 @@ class Agilent34410aTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.auto.is_running())
         self.assertFalse(self.amplifier[-1])
         self.assertEqual(self.frames[-1], HWCodec.FRAME_SYS_RESET)
-        rm.open_resource.assert_called_once()  # Verify reuses the identified session.
+        self.assertEqual(rm.open_resource.call_count, 2)
+        self.assertEqual(visa.ResourceManager.call_count, 2)
+        self.assertTrue(instrument.closed)
+        self.assertIsNone(self.auto._rm)
 
     async def test_frontend_current_calibration_then_nine_point_verify(self):
         await self._frontend_current_workflow(frequency_mode=False)
@@ -1748,6 +1757,70 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
         patcher = patch("logic.VisaWorker.ResourceManager", self.visa.ResourceManager)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    async def test_all_meters_release_worker_and_reject_wrong_serial_after_disconnect(self):
+        from logic.VisaWorker import VisaOperationError
+        self.assertEqual(len(AutoCal._SUPPORTED_MODELS), 14)
+        self.auto._sendFrames = AsyncMock()
+        for model in sorted(AutoCal._SUPPORTED_MODELS):
+            with self.subTest(model=model):
+                brand = ("FLUKE" if model.startswith("88") else
+                         "RIGOL" if model.startswith("DM") else "Keysight")
+                identity = f"{brand},{model},ORIGINAL,1"
+                self.rm.open_resource.side_effect = [
+                    _VisaInstrument(identity), _VisaInstrument(identity.replace("ORIGINAL", "OTHER")),
+                    _VisaInstrument(identity)]
+                await self.auto._io(self.auto._connectDmm)
+                meter = self.auto._dmm
+                self.assertEqual(self.auto._dmmModel, model)
+                with self.assertRaisesRegex(RuntimeError, "USB disconnected"):
+                    self.auto._checkDisconnect(VisaOperationError(dict(id=1, errno=19)), "test")
+                await self.auto._finish()
+                self.assertTrue(meter.closed)
+                self.assertIsNone(self.auto._rm)
+                with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                    await self.auto._io(self.auto._connectDmm)
+                await self.auto._io(self.auto._connectDmm)
+                self.assertEqual(self.auto._dmmIdn, identity)
+                await self.auto._finish()
+                self.assertIsNone(self.auto._dmm)
+                self.assertIsNone(self.auto._rm)
+
+    async def test_timeout_reopens_only_same_meter_and_discards_partial_samples(self):
+        self.auto._resetFpga = self.auto._outputDc = self.auto._sendFrames = AsyncMock()
+        resource = self.rm.list_resources.return_value[0]
+        for model in sorted(AutoCal._SUPPORTED_MODELS - {"DM3068"}):
+            with self.subTest(model=model):
+                brand = ("FLUKE" if model.startswith("88") else
+                         "RIGOL" if model.startswith("DM") else "Agilent")
+                identity = f"{brand},{model},SERIAL,1"
+                old, fresh = _VisaInstrument(identity), _VisaInstrument(identity)
+                old.query = Mock(side_effect=[identity, "99", TimeoutError("lost")])
+                fresh.query = Mock(side_effect=[identity] + ["2"] * 10)
+                replacement = Mock()
+                replacement.open_resource.return_value = fresh
+                self.visa.ResourceManager.side_effect = [self.rm, replacement]
+                self.rm.open_resource.return_value = old
+                await self.auto._io(self.auto._connectDmm)
+                def read(command):
+                    return self.auto._dmm.query(command)
+                clock = SimpleNamespace(monotonic=lambda: next(ticks) * 0.01)
+                ticks = iter(range(1000))
+                with patch("logic.AutoCal.time", clock), \
+                        patch.object(self.auto, "_configureDmm") as configure, \
+                        patch.object(self.auto, "_readDmm", read), \
+                        patch.object(self.auto, "_recoverDm3068") as special, \
+                        patch("logic.AutoCal.asyncio.sleep", new=AsyncMock()):
+                    result = await self.auto._measurePoint(0, 1, False, 2, [],
+                        settle_sec=0, sample_sec=0.01)
+                    self.assertEqual(result[:3], (2, 0, 5))
+                    special.assert_not_called()
+                    self.assertEqual(configure.call_count, 2)
+                self.assertTrue(old.closed)
+                replacement.open_resource.assert_called_once_with(resource)
+                replacement.list_resources.assert_not_called()
+                await self.auto._finish()
+                self.assertTrue(fresh.closed)
 
     async def test_first_connection_enumerates_opens_and_identifies(self):
         self.assertTrue(await self.auto._io(self.auto._connectDmm))

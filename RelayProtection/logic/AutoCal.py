@@ -31,6 +31,7 @@ class AutoCal:
     _KEYSIGHT_MODELS = _AGILENT_3441X | _TRUEVOLT_6_5 | {"34401A"}
     _FLUKE_MODELS = frozenset({"8845A", "8846A"})
     _CONF_READ_MODELS = _KEYSIGHT_MODELS | _FLUKE_MODELS
+    _SUPPORTED_MODELS = _RIGOL_NATIVE_MODELS | _CONF_READ_MODELS | {"DM858", "DM858E"}
     # Seconds. Host polling is independent of the meter's AUTO trigger delay.
     _DM3068_SWITCH_WAIT = 0.30
     _DM3068_CONFIG_WAIT = 1.0
@@ -59,7 +60,7 @@ class AutoCal:
         self._dmmModel = None
         self._dmmIdn = None
         self._dmmResource = None
-        self._disconnectedUsb = None
+        self._requiredMeter = None
         self._dmmLock = asyncio.Lock()
         self._options = {}
 
@@ -184,13 +185,13 @@ class AutoCal:
         # Only a new user-initiated run may re-arm after a disconnect.
         # Never fall through to another meter while the original is absent.
         expected = None
-        if self._disconnectedUsb:
-            previous, expected = self._disconnectedUsb
+        if self._requiredMeter:
+            previous, expected = self._requiredMeter
             if resource and resource != previous:
-                raise RuntimeError("Reconnect the original DM3068 before restarting calibration")
+                raise RuntimeError("Reconnect the original meter before restarting calibration")
             resource = previous
         failures = []
-        if self._dmm and resource and resource != self._dmmResource:
+        if self._dmm and (expected is not None or (resource and resource != self._dmmResource)):
             self._closeDmm()
         try:
             if self._dmm:
@@ -199,8 +200,9 @@ class AutoCal:
                 return True
         except Exception as exc:
             failures.append(f"cached {self._dmmResource}: {exc}")
-            if self._dmmModel == "DM3068" and (self._dmmResource or "").upper().startswith("USB"):
-                resource = self._dmmResource
+            if self._dmmResource and self._dmmModel in self._SUPPORTED_MODELS:
+                resource, expected = self._dmmResource, self._dmmIdn
+                self._requiredMeter = (resource, expected)
             self._discardFailedSession()
         try:
             from logic.VisaWorker import ResourceManager
@@ -240,9 +242,9 @@ class AutoCal:
                     if expected is not None:
                         fields = identification.split(",")
                         if identification != expected or len(fields) < 3 or not fields[2].strip(' "'):
-                            raise RuntimeError("DM3068 identity mismatch after USB disconnect")
+                            raise RuntimeError("DMM identity mismatch after reconnection")
                     self._acceptDmm(identification)
-                    self._disconnectedUsb = None
+                    self._requiredMeter = None
                     self._dmm = instrument
                     self._dmmResource = resource
                     logger.info("Connected DMM: %s", identification)
@@ -277,15 +279,15 @@ class AutoCal:
     def _discardFailedSession(self):
         # Called under _dmmLock with the amplifier off. Never repeat a
         # measurement on a timed-out session or resume a partial point.
-        reset_worker = self._dmmModel == "DM3068"
-        self._closeDmm()
-        if reset_worker and self._rm is not None:
+        if self._dmm is not None:
+            self._closeDmm()
+        if self._rm is not None:
             manager, self._rm = self._rm, None
             try:
                 manager.close()
-                logger.info("DM3068 worker retired; next connection requires fresh *IDN?")
+                logger.info("DMM worker retired; next connection requires fresh *IDN?")
             except Exception:
-                logger.exception("DM3068 worker cleanup failed; manager detached")
+                logger.exception("DMM worker cleanup failed; manager detached")
 
     def _acceptDmm(self, identification):
         if not identification:
@@ -510,8 +512,8 @@ class AutoCal:
             logger.exception("Failed to reset FPGA after calibration")
         finally:
             try:
-                # Never carry a DM3068 USB handle into the next channel.
-                if self._dmmModel == "DM3068" and (self._dmmResource or "").upper().startswith("USB"):
+                # Release the instrument and its worker before accepting another channel.
+                if self._dmmResource or self._rm is not None:
                     await self._io(self._discardFailedSession)
             finally:
                 self._running = False
@@ -575,16 +577,20 @@ class AutoCal:
                     self._checkStop()
                     self._sendStatus(int(progress_start), stage="recovering",
                                      retry=attempt + 1, ch=HWConfig.UnmapChannel(ch))
-                    await self._io(self._recoverDm3068, attempt == 1)
+                    if self._dmmModel == "DM3068":
+                        await self._io(self._recoverDm3068, attempt == 1)
+                    else:
+                        await self._io(self._reopenMeter)
                 except Exception:
                     await self._io(self._discardFailedSession)
                     raise
-                logger.warning("DM3068 retrying entire point attempt=%d; old samples discarded",
+                logger.warning("DMM retrying entire point attempt=%d; old samples discarded",
                                attempt + 2)
 
-    def _checkUsbDisconnect(self, exc, context):
-        if not (self._dmmResource or "").upper().startswith("USB"):
+    def _checkDisconnect(self, exc, context):
+        if not self._dmmResource:
             return
+        transport = self._dmmResource.split("::", 1)[0].upper().rstrip("0123456789")
         cause, seen = exc, set()
         while cause is not None and id(cause) not in seen:
             seen.add(id(cause))
@@ -592,11 +598,11 @@ class AutoCal:
             if (getattr(cause, "errno", None) == 19
                     or getattr(cause, "backend_error_code", None) == -4
                     or getattr(cause, "error_code", None) == -1073807194):
-                self._disconnectedUsb = (self._dmmResource, self._dmmIdn)
-                logger.error("DM3068 disconnected resource=%r idn=%r %s: %s",
+                self._requiredMeter = (self._dmmResource, self._dmmIdn)
+                logger.error("DMM disconnected resource=%r idn=%r %s: %s",
                              self._dmmResource, self._dmmIdn, context, exc)
                 raise RuntimeError(
-                    f"DM3068 USB disconnected; {context}; {exc}; output disabled, point discarded. "
+                    f"{self._dmmModel} {transport} disconnected; {context}; {exc}; output disabled, point discarded. "
                     "Reconnect the same meter and restart this channel.") from exc
             cause = cause.__cause__
 
@@ -609,6 +615,18 @@ class AutoCal:
                 return True
             exc = exc.__cause__
         return False
+
+    def _reopenMeter(self):
+        # Only use standard VISA close/open and *IDN? here. The old worker
+        # may still hold a late reply. Reconfigure and settle a whole new point.
+        self._checkStop()
+        resource, identity = self._dmmResource, self._dmmIdn
+        self._requiredMeter = (resource, identity)
+        self._discardFailedSession()
+        self._checkStop()
+        if not self._connectDmm(pinned_resource=resource):
+            raise RuntimeError("DMM reconnection failed")
+        self._checkStop()
 
     def _recoverDm3068(self, force_reset=False):
         # Output is already disabled. A late response belongs ONLY to the
@@ -645,15 +663,19 @@ class AutoCal:
             except _Stopped:
                 raise
             except Exception as exc:
-                self._checkUsbDisconnect(exc, "USB recovery")
+                self._checkDisconnect(exc, "USB recovery")
                 logger.warning("DM3068 USB transport recovery failed", exc_info=True)
         self._checkStop()
         self._discardFailedSession()
         self._checkStop()
+        if expected_resource:
+            self._requiredMeter = (expected_resource, expected_identity)
         if (expected_resource or '').upper().startswith('USB'):
             # Reopen only the meter that was in use, even during a bus reset.
             time.sleep(0.5)
             self._checkStop()
+            connected = self._connectDmm(pinned_resource=expected_resource)
+        elif expected_resource:
             connected = self._connectDmm(pinned_resource=expected_resource)
         else:
             connected = self._connectDmm()
@@ -688,10 +710,10 @@ class AutoCal:
         except _Stopped:
             raise
         except Exception as exc:
-            if not dm3068:
+            if self._dmmModel not in self._SUPPORTED_MODELS:
                 raise
-            self._checkUsbDisconnect(exc, context)
-            if self._isVisaTimeout(exc):
+            self._checkDisconnect(exc, context)
+            if (dm3068 or self._dmmResource) and self._isVisaTimeout(exc):
                 raise _PointQueryTimeout(
                     f"DMM configuration timeout; {context}; {exc}; "
                     "output disabled; point discarded") from exc
@@ -763,16 +785,15 @@ class AutoCal:
                 raise
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                if query_failed and self._dmmModel in self._RIGOL_NATIVE_MODELS | self._CONF_READ_MODELS:
+                if query_failed and self._dmmModel in self._SUPPORTED_MODELS:
                     # A timed-out query may still be pending in the instrument.
                     # Do not pile more queries onto it while current flows.
                     # Discard this point even if earlier readings were valid.
                     self._setAmplifier(False)
                     logger.error("DMM query failed: %s; poll=%d valid=%d previous_raw=%r; %s",
                                  context, polls, len(samples), last_raw, last_error)
-                    if dm3068:
-                        self._checkUsbDisconnect(exc, f"{context}; target={target}; valid={len(samples)}")
-                    if dm3068 and self._isVisaTimeout(exc):
+                    self._checkDisconnect(exc, f"{context}; target={target}; valid={len(samples)}")
+                    if (dm3068 or self._dmmResource) and self._isVisaTimeout(exc):
                         raise _PointQueryTimeout(
                             f"DMM query timeout; {context}; valid={len(samples)}; "
                             f"{last_error}; output disabled; point discarded") from exc
@@ -904,7 +925,7 @@ class AutoCal:
         return quantized
 
     def _frequencyOptions(self, ch, curr_mode):
-        if self._dmmModel not in self._RIGOL_NATIVE_MODELS | self._CONF_READ_MODELS | {"DM858", "DM858E"}:
+        if self._dmmModel not in self._SUPPORTED_MODELS:
             raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068, Agilent/Keysight 34401A/34410A/34411A/L4411A/34460A/34461A/34465A or Fluke 8845A/8846A; connected *IDN?={self._dmmIdn!r}")
         amplitude = Calibration._number(self._options.get("referenceRms", 0.5 if ch in HWConfig.I_CHANNELS else 57.735), "referenceRms")
         if amplitude <= 0:
