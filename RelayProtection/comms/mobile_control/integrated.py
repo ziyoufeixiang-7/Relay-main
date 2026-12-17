@@ -4,6 +4,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import tempfile
 import uuid
@@ -20,13 +21,38 @@ LOCAL_LOCALES = ('zh-CN', 'en-US', 'fr-FR')
 LOCALE_ENDPOINTS = {'/local-locale': 'locale.json', '/local-locale/test': 'test-locale.json'}
 
 
+def valid_transformer(data):
+    return (isinstance(data, dict) and set(data) == {'primary', 'revision', 'ct1', 'ct2', 'pt1', 'pt2'}
+            and type(data['primary']) is bool and type(data['revision']) is int
+            and 0 <= data['revision'] < 2**53 - 1
+            and all(type(data[k]) in (int, float) and 1e-6 <= data[k] <= 1e9 and math.isfinite(data[k])
+                    for k in ('ct1', 'ct2', 'pt1', 'pt2')))
+
+
+def load_transformer(path):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if valid_transformer(data):
+            return data
+    except FileNotFoundError:
+        return dict(primary=False, revision=0, ct1=1, ct2=1, pt1=1, pt2=1)
+    except (ValueError, OSError):
+        pass
+    LOG.error('Invalid transformer configuration: %s', path)
+    return None
+
+
 def save_local_locale(path, locale):
+    save_preference(path, locale)
+
+
+def save_preference(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
-            json.dump(locale, handle)
+            json.dump(value, handle, allow_nan=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -80,6 +106,9 @@ class IntegratedGateway(Gateway):
                                             str(Path.cwd() / 'index.html'))
         self.locale_directory = Path(os.environ.get('RELAY_LOCALE_DIRECTORY', '/var/lib/relay/preferences'))
         self.locale_lock = asyncio.Lock()
+        self.transformer_path = Path(os.environ.get(
+            'RELAY_TRANSFORMER_FILE', self.locale_directory / 'transformer.json'))
+        self.transformer = load_transformer(self.transformer_path)
 
     def engine_idle(self):
         terminal = getattr(self.dispatcher, '_stopEvent', None)
@@ -90,6 +119,26 @@ class IntegratedGateway(Gateway):
         return self.engine_idle() and super().idle()
 
     async def handle(self, client, data):
+        if (isinstance(data, dict) and data.get('gateway') is True
+                and data.get('action') == 'transformer_set'):
+            async with self.lock:
+                settings = data.get('transformer')
+                if (client.blocked or client.closing or not self.state(client)['canStart']
+                        or not self.transformer or not valid_transformer(settings)
+                        or settings['revision'] != self.transformer['revision']
+                        or (client.role == 'remote' and (not client.lease or data.get('lease') != client.lease))):
+                    await self.reject(client, 'transformer_conflict')
+                    return
+                updated = dict(settings, revision=settings['revision'] + 1)
+                try:
+                    await asyncio.to_thread(save_preference, self.transformer_path, updated)
+                except OSError:
+                    LOG.exception('Cannot persist CT/PT settings')
+                    await self.reject(client, 'transformer_write_failed')
+                    return
+                self.transformer = updated
+                await self.states(force=True)
+            return
         # Existing on-device pages send raw commands. Use the SAME lease, stop
         # and idle checks as new clients. Never unwrap remote raw commands.
         if (client.role == 'local' and isinstance(data, dict) and 'gateway' not in data
@@ -122,7 +171,7 @@ class IntegratedGateway(Gateway):
 
     def state(self, client):
         return {**super().state(client), 'simulation': False,
-                'integratedBackend': True,
+                'integratedBackend': True, 'transformer': self.transformer,
                 **({'deviceConfig': public_config(self.config)} if self.config else {})}
 
     async def send_upstream(self, data):

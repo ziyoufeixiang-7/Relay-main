@@ -31,6 +31,31 @@ class IntegratedTests(unittest.IsolatedAsyncioTestCase):
     async def action(self, client, action, **fields):
         await self.gateway.handle(client, {'gateway': True, 'action': action, **fields})
 
+    async def test_transformer_shared_without_dispatch(self):
+        with TemporaryDirectory() as tmp, patch.dict('os.environ', RELAY_TRANSFORMER_FILE=str(Path(tmp) / 'ratio.json')):
+            self.setUp()
+            g = self.gateway
+            settings = dict(ct1=600, ct2=5, pt1=110000, pt2=100, primary=True, revision=0)
+            async def save(client, **changes):
+                await self.action(client, 'transformer_set', transformer=dict(settings, **changes),
+                                  lease=client.lease)
+            await save(self.phone)
+            await save(self.local, ct2=0)
+            g.active = True
+            await save(self.local)
+            g.active = False
+            self.assertEqual(g.transformer['revision'], 0)
+            await save(self.local)
+            await save(self.local, ct1=123)
+            self.assertEqual(g.state(self.phone)['transformer'], dict(settings, revision=1))
+            await self.action(self.local, 'remote_enable')
+            await self.action(self.phone, 'claim')
+            await save(self.phone, primary=False, revision=1)
+            restored = IntegratedGateway(require_enrollment=False, host='127.0.0.1', port=0)
+            self.assertEqual(restored.transformer, dict(settings, primary=False, revision=2))
+            self.assertEqual(g.state(self.local)['transformer'], restored.transformer)
+            g.dispatcher.HandleCommand.assert_not_awaited()
+
     async def test_claim_deduplicate_reclaim_and_hardware_confirmation(self):
         await self.action(self.local, 'remote_enable')
         await self.action(self.phone, 'claim')
