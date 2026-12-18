@@ -54,6 +54,14 @@ class IntegratedTests(unittest.IsolatedAsyncioTestCase):
             restored = IntegratedGateway(require_enrollment=False, host='127.0.0.1', port=0)
             self.assertEqual(restored.transformer, dict(settings, primary=False, revision=2))
             self.assertEqual(g.state(self.local)['transformer'], restored.transformer)
+            self.assertTrue(g.state(self.phone)['transformerChannels'])
+            channels = dict(pt=[[110000, 100]] * 6, ct=[[600, 5], [1200, 5]] * 3)
+            await save(self.phone, channels=channels, revision=2)
+            self.assertEqual(g.state(self.local)['transformer']['channels'], channels)
+            await save(self.phone, revision=3)
+            self.assertEqual(g.transformer['revision'], 3)
+            reloaded = IntegratedGateway(require_enrollment=False, host='127.0.0.1', port=0)
+            self.assertEqual(reloaded.transformer, g.transformer)
             g.dispatcher.HandleCommand.assert_not_awaited()
 
     async def test_claim_deduplicate_reclaim_and_hardware_confirmation(self):

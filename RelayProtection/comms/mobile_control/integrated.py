@@ -22,6 +22,19 @@ LOCALE_ENDPOINTS = {'/local-locale': 'locale.json', '/local-locale/test': 'test-
 
 
 def valid_transformer(data):
+    if isinstance(data, dict) and 'channels' in data:
+        data = data.copy()
+        channels = data.pop('channels')
+        if not isinstance(channels, dict) or set(channels) != {'pt', 'ct'}:
+            return False
+        pt, ct = channels['pt'], channels['ct']
+        if not isinstance(pt, list) or not isinstance(ct, list) or (len(pt), len(ct)) not in ((4, 3), (6, 6)):
+            return False
+        if pt[0] != [data.get('pt1'), data.get('pt2')] or ct[0] != [data.get('ct1'), data.get('ct2')]:
+            return False
+        if not all(isinstance(pair, list) and len(pair) == 2 and
+                   all(type(n) in (int, float) and 1e-6 <= n <= 1e9 for n in pair) for pair in pt + ct):
+            return False
     return (isinstance(data, dict) and set(data) == {'primary', 'revision', 'ct1', 'ct2', 'pt1', 'pt2'}
             and type(data['primary']) is bool and type(data['revision']) is int
             and 0 <= data['revision'] < 2**53 - 1
@@ -125,6 +138,7 @@ class IntegratedGateway(Gateway):
                 settings = data.get('transformer')
                 if (client.blocked or client.closing or not self.state(client)['canStart']
                         or not self.transformer or not valid_transformer(settings)
+                        or ('channels' in self.transformer and 'channels' not in settings)
                         or settings['revision'] != self.transformer['revision']
                         or (client.role == 'remote' and (not client.lease or data.get('lease') != client.lease))):
                     await self.reject(client, 'transformer_conflict')
@@ -172,6 +186,7 @@ class IntegratedGateway(Gateway):
     def state(self, client):
         return {**super().state(client), 'simulation': False,
                 'integratedBackend': True, 'transformer': self.transformer,
+                'transformerChannels': True,
                 **({'deviceConfig': public_config(self.config)} if self.config else {})}
 
     async def send_upstream(self, data):
