@@ -19,8 +19,8 @@ def probe(meter, resource, baud, ending, read):
     if read:
         # Operator selects the function and range on the front panel.
         for _ in range(3):
-            raw = meter.query(":READ?").strip()
-            print("READ:", repr(raw))
+            raw = meter.query("MEAS1?").strip()
+            print("MEAS1:", repr(raw))
             value = float(raw)
             if not math.isfinite(value) or abs(value) >= 1e30:
                 raise ValueError("Invalid or overload response")
@@ -31,7 +31,7 @@ def main():
     parser.add_argument("resource", nargs="?", help="Exact VISA resource, omit to list")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--crlf", action="store_true")
-    parser.add_argument("--read", action="store_true", help="Try :READ? three times after identification")
+    parser.add_argument("--read", action="store_true", help="Try MEAS1? three times after identification")
     args = parser.parse_args()
     manager = ResourceManager()
     try:

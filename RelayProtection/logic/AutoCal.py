@@ -31,7 +31,7 @@ class AutoCal:
     _KEYSIGHT_MODELS = _AGILENT_3441X | _TRUEVOLT_6_5 | {"34401A"}
     _FLUKE_MODELS = frozenset({"8845A", "8846A"})
     _CONF_READ_MODELS = _KEYSIGHT_MODELS | _FLUKE_MODELS
-    _SUPPORTED_MODELS = _RIGOL_NATIVE_MODELS | _CONF_READ_MODELS | {"DM858", "DM858E"}
+    _SUPPORTED_MODELS = _RIGOL_NATIVE_MODELS | _CONF_READ_MODELS | {"DM858", "DM858E", "MP730889"}
     # Seconds. Host polling is independent of the meter's AUTO trigger delay.
     _DM3068_SWITCH_WAIT = 0.30
     _DM3068_CONFIG_WAIT = 1.0
@@ -223,7 +223,16 @@ class AutoCal:
             logger.info("DMM VISA resources: %s", resources)
             if not resources:
                 raise RuntimeError("No VISA DMM resources found; check USB connection/permissions and PyUSB/libusb")
-            for resource in resources:
+            # Keep every legacy probe first. Retry USB serial adapters only,
+            # never the Pi UART or an unrelated instrument after reconnect.
+            serial_mp = [name for name in resources if name.upper().startswith(
+                ("ASRL/DEV/TTYUSB", "ASRL/DEV/TTYACM"))]
+            if resource and resource.upper().startswith("ASRL"):
+                serial_mp = [resource]
+            probes = [(name, False) for name in resources]
+            if expected is None or self._isMp730889(expected):
+                probes.extend((name, True) for name in serial_mp)
+            for resource, mp_serial in probes:
                 self._checkStop()
                 instrument = None
                 try:
@@ -233,12 +242,15 @@ class AutoCal:
                         instrument.read_termination = "\n"
                         instrument.write_termination = "\n"
                     elif resource.upper().startswith("ASRL"):
-                        # DM3068 programming guide: RS232 commands end in CRLF.
-                        # Use the meter's default 9600 / 8-N-1 serial settings.
+                        if mp_serial:
+                            instrument.baud_rate = 115200
+                        # Preserve DM3068 default 9600 / 8-N-1 with CRLF on the first pass.
                         instrument.read_termination = "\n"
-                        instrument.write_termination = "\r\n"
+                        instrument.write_termination = "\n" if mp_serial else "\r\n"
                     identification = instrument.query("*IDN?").strip()
                     logger.info("DMM %s *IDN?: %r", resource, identification)
+                    if mp_serial and not self._isMp730889(identification):
+                        raise ValueError("115200 probe did not identify MP730889")
                     if expected is not None:
                         fields = identification.split(",")
                         if identification != expected or len(fields) < 3 or not fields[2].strip(' "'):
@@ -289,6 +301,12 @@ class AutoCal:
             except Exception:
                 logger.exception("DMM worker cleanup failed; manager detached")
 
+    @staticmethod
+    def _isMp730889(identification):
+        fields = [part.strip().strip('"').upper() for part in identification.split(",")]
+        return (len(fields) >= 2 and fields[0].replace(" ", "") in {"MULTICOMP", "MULTICOMPPRO"}
+                and fields[1] == "MP730889")
+
     def _acceptDmm(self, identification):
         if not identification:
             raise ValueError("Empty *IDN? response")
@@ -302,11 +320,18 @@ class AutoCal:
             self._dmmModel = model
         if model in self._FLUKE_MODELS and fields[0] in {"FLUKE", "FLUKE CORPORATION"}:
             self._dmmModel = model
+        if self._isMp730889(identification):
+            self._dmmModel = "MP730889"
+        elif model == "MP730889":
+            raise ValueError("Unrecognized MP730889 manufacturer")
         if self._dmmModel is None:
-            logger.warning("DMM identification %r uses legacy SCPI configuration; frequency calibration requires DM858/DM858E/DM3058/DM3058E/DM3068/34401A/34410A/34411A/L4411A/34460A/34461A/34465A/8845A/8846A",
+            logger.warning("DMM identification %r uses legacy SCPI configuration; frequency calibration requires DM858/DM858E/DM3058/DM3058E/DM3068/34401A/34410A/34411A/L4411A/34460A/34461A/34465A/8845A/8846A/MP730889",
                            identification)
 
     def _configureDmm(self, commands, is_ac):
+        if self._dmmModel == "MP730889":
+            self._configureMp730889(commands[0])
+            return
         # Preserve the proven workflow: configure, settle, then READ?. No
         # additional range/NPLC/trigger readback or error-queue gate. Firmware
         # may round a requested range (e.g. 0.1 -> 1); readings remain in V/A.
@@ -328,6 +353,34 @@ class AutoCal:
             nplc = 20 if self._dmmModel in {"DM858", "DM858E"} else 10
             self._dmm.write(f"{function}:NPLC {nplc}")
         time.sleep(0.5)  # VISA worker only; stop handling stays responsive.
+
+    def _mpReadCommand(self):
+        profile = self._options.get("mp730889Protocol", "primary")
+        if profile not in ("primary", "standard"):
+            raise ValueError("mp730889Protocol must be primary or standard")
+        return "MEAS1?" if profile == "primary" else ":READ?"
+
+    def _configureMp730889(self, command):
+        # Distinct SCPI profile. Confirm primary function with output disabled.
+        function, limit = command.split()
+        _, _, quantity, mode = function.split(":")
+        read_command = self._mpReadCommand()
+        self._dmm.write(command)
+        time.sleep(0.5)
+        query = "FUNC1?" if read_command == "MEAS1?" else ":CONF?"
+        reply = self._dmm.query(query).strip().strip('"').upper()
+        if query == ":CONF?":
+            # Standard response can include a range and resolution.
+            reply = reply.replace('"', '').replace(',', ' ').split()[0]
+        actual = "".join(reply.split()).replace(":", "")
+        allowed = {quantity + mode, mode + ("V" if quantity == "VOLT" else "I")}
+        if mode == "DC":
+            allowed.add(quantity)
+        if actual not in allowed:
+            raise ValueError(f"MP730889 expected {quantity}:{mode}, got {reply!r}")
+        self._mpLimit = float(limit)
+        # Confirm scalar query support before enabling the amplifier.
+        self._readDmm(read_command)
 
     def _configureConfRead(self, commands, is_ac):
         # Shared SCPI configuration for 3441x, L4411A and six-and-a-half digit Truevolt.
@@ -423,6 +476,14 @@ class AutoCal:
         time.sleep(0.5)
 
     def _readDmm(self, read_command):
+        if self._dmmModel == "MP730889":
+            raw = self._dmm.query(read_command).strip()
+            if not raw or any(c not in "0123456789.eE+-" for c in raw):
+                raise ValueError(f"Expected one MP730889 scalar, got {raw!r}")
+            value = float(raw)
+            if not math.isfinite(value) or abs(value) > self._mpLimit * 1.1:
+                raise ValueError(f"Invalid MP730889 reading: {raw!r}")
+            return raw
         if self._dmmModel in self._RIGOL_NATIVE_MODELS:
             # In native mode MEAS? returns TRUE/FALSE, NOT a measurement.
             # Poll readiness instead of counting the same cached sample again.
@@ -696,6 +757,8 @@ class AutoCal:
         quantity = "CURR" if measurement_mode == "current_direct" else "VOLT"
         dm3068 = self._dmmModel == "DM3068"
         read_command = f":MEAS:{quantity}:{'AC' if is_ac else 'DC'}?" if self._dmmModel in self._RIGOL_NATIVE_MODELS else ":READ?"
+        if self._dmmModel == "MP730889":
+            read_command = self._mpReadCommand()
         context = (f"model={self._dmmModel}, ch={HWConfig.UnmapChannel(ch)}, "
                    f"mode={measurement_mode}, function={'AC' if is_ac else 'DC'}, "
                    f"config={commands!r}")
@@ -819,6 +882,22 @@ class AutoCal:
 
     def _commands(self, ch, curr_mode, is_ac, amplitude, frequency_hz=50.0):
         suffix = "AC" if is_ac else "DC"
+        if self._dmmModel == "MP730889":
+            if is_ac and not 20 - 1 / HWConfig.FREQ <= frequency_hz <= 1000 + 1 / HWConfig.FREQ:
+                raise ValueError("MP730889 requires 20-1000 Hz")
+            value = abs(amplitude)
+            if ch in HWConfig.I_CHANNELS and curr_mode != 0:
+                # Keep all direct points on the 10 A jack, including zero.
+                if not value <= 7:
+                    raise ValueError("MP730889 continuous direct measurement limited to 7 A")
+                return [f":CONF:CURR:{suffix} {5 if value <= 5 else 10}"]
+            if ch in HWConfig.I_CHANNELS:
+                value *= self._shuntImpedance(frequency_hz, is_ac)
+            ranges = (0.5, 5, 50, 500, 750) if is_ac else (0.05, 0.5, 5, 50, 500, 1000)
+            for limit in ranges:
+                if value <= limit:
+                    return [f":CONF:VOLT:{suffix} {limit}"]
+            raise ValueError("MP730889 voltage exceeds range")
         if self._dmmModel in self._CONF_READ_MODELS and ch in HWConfig.I_CHANNELS and curr_mode != 0 and abs(amplitude) > 3:
             raise ValueError(f"{self._dmmModel} direct-current measurement is limited to 3 A (RMS for AC)")
         if self._dmmModel in self._RIGOL_NATIVE_MODELS:
@@ -913,6 +992,8 @@ class AutoCal:
         self._saved()
 
     def _frequencies(self, default=None):
+        if self._dmmModel == "MP730889" and default is None:
+            default = [freq for freq in self.DEFAULT_FREQUENCIES if freq <= 1000]
         values = self._options.get("frequenciesHz", default if default is not None else self.DEFAULT_FREQUENCIES)
         if not isinstance(values, (list, tuple)) or len(values) < 2:
             raise ValueError("frequenciesHz needs at least two points")
@@ -922,11 +1003,13 @@ class AutoCal:
         quantized = [HWConfig.ConvertFreqToReg(value) / HWConfig.FREQ for value in requested]
         if quantized[0] < 20 - 1 / HWConfig.FREQ or any(a >= b for a, b in zip(quantized, quantized[1:])):
             raise ValueError("AC points must be >= 20 Hz and distinct after DDS quantization")
+        if self._dmmModel == "MP730889" and requested[-1] > 1000 + 1 / HWConfig.FREQ:
+            raise ValueError("MP730889 requires 20-1000 Hz")
         return quantized
 
     def _frequencyOptions(self, ch, curr_mode):
         if self._dmmModel not in self._SUPPORTED_MODELS:
-            raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068, Agilent/Keysight 34401A/34410A/34411A/L4411A/34460A/34461A/34465A or Fluke 8845A/8846A; connected *IDN?={self._dmmIdn!r}")
+            raise ValueError(f"Frequency calibration requires RIGOL DM858/DM858E/DM3058/DM3058E/DM3068, Agilent/Keysight 34401A/34410A/34411A/L4411A/34460A/34461A/34465A, Fluke 8845A/8846A or Multicomp Pro MP730889; connected *IDN?={self._dmmIdn!r}")
         amplitude = Calibration._number(self._options.get("referenceRms", 0.5 if ch in HWConfig.I_CHANNELS else 57.735), "referenceRms")
         if amplitude <= 0:
             raise ValueError("referenceRms must be positive")

@@ -1760,11 +1760,12 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_meters_release_worker_and_reject_wrong_serial_after_disconnect(self):
         from logic.VisaWorker import VisaOperationError
-        self.assertEqual(len(AutoCal._SUPPORTED_MODELS), 14)
+        self.assertEqual(len(AutoCal._SUPPORTED_MODELS), 15)
         self.auto._sendFrames = AsyncMock()
         for model in sorted(AutoCal._SUPPORTED_MODELS):
             with self.subTest(model=model):
-                brand = ("FLUKE" if model.startswith("88") else
+                brand = ("MULTICOMP PRO" if model == "MP730889" else
+                         "FLUKE" if model.startswith("88") else
                          "RIGOL" if model.startswith("DM") else "Keysight")
                 identity = f"{brand},{model},ORIGINAL,1"
                 self.rm.open_resource.side_effect = [
@@ -1791,7 +1792,8 @@ class DmmConnectionTests(unittest.IsolatedAsyncioTestCase):
         resource = self.rm.list_resources.return_value[0]
         for model in sorted(AutoCal._SUPPORTED_MODELS - {"DM3068"}):
             with self.subTest(model=model):
-                brand = ("FLUKE" if model.startswith("88") else
+                brand = ("MULTICOMP PRO" if model == "MP730889" else
+                         "FLUKE" if model.startswith("88") else
                          "RIGOL" if model.startswith("DM") else "Agilent")
                 identity = f"{brand},{model},SERIAL,1"
                 old, fresh = _VisaInstrument(identity), _VisaInstrument(identity)

@@ -9,7 +9,7 @@ def test_serial_read():
     probe(meter, "ASRL3::INSTR", 115200, "\r\n", True)
     assert meter.baud_rate == 115200
     assert meter.write_termination == "\r\n"
-    assert [c.args[0] for c in meter.query.call_args_list] == ["*IDN?"] + [":READ?"] * 3
+    assert [c.args[0] for c in meter.query.call_args_list] == ["*IDN?"] + ["MEAS1?"] * 3
     meter.write.assert_not_called()
 
 
