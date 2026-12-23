@@ -123,7 +123,7 @@ class MpTests(unittest.IsolatedAsyncioTestCase):
         self.meter.write.assert_called_with("RANGE 6")
 
     async def test_wrong_function_or_milliamp_range_never_energizes(self):
-        for replies in [["CURR AC"] * 8, (["CURR"] + ["CURR", "500 mA"] * 4) * 2]:
+        for replies in [["CURR AC"] * 16, (["CURR"] + ["CURR", "500 mA"] * 4) * 2]:
             self.a._acceptDmm(IDN)
             self.a._dmm = self.meter = Mock()
             self.a._setAmplifier.reset_mock()
@@ -153,3 +153,27 @@ class MpTests(unittest.IsolatedAsyncioTestCase):
             result = await self.a._measurePoint(3, 1, False, 0, [":CONF:CURR:DC 5"],
                                                 settle_sec=0, sample_sec=1e-12)
         self.assertEqual(result[:3], (0, 0, 5))
+
+    @patch("logic.AutoCal.time.sleep")
+    def test_primary_selector_after_ignored_conf(self, sleep):
+        for mode, stale, expected, selectors in [
+            ("DC", "CURR AC", "CURR", ['FUNC1 "CURR"']),
+            ("DC", "CURR AC", "CURR DC", ['FUNC1 "CURR"', 'FUNC1 "CURR DC"']),
+            ("AC", "CURR", "CURR AC", ['FUNC1 "CURR AC"']),
+        ]:
+            with self.subTest(mode=mode, selectors=selectors):
+                self.meter.reset_mock()
+                self.meter.query.side_effect = ([stale] * (4 * (1 + len(selectors)))
+                                                + [expected, expected, "5 A", "0"])
+                self.a._configureDmm([f":CONF:CURR:{mode} 5"], mode == "AC")
+                self.assertEqual([c.args[0] for c in self.meter.write.call_args_list],
+                                 [f"CONF:CURR:{mode} 5", f"CONF:CURR:{mode} AUTO", *selectors, "RANGE 5"])
+                self.assertEqual(self.meter.query.call_args.args, ("MEAS1?",))
+
+    @patch("logic.AutoCal.time.sleep")
+    def test_selector_timeout_does_not_send_more_commands(self, sleep):
+        self.meter.query.side_effect = ["CURR AC"] * 8 + [TimeoutError("late response")]
+        with self.assertRaises(TimeoutError):
+            self.a._configureDmm([":CONF:CURR:DC 5"], False)
+        self.meter.write.assert_called_with('FUNC1 "CURR"')
+        self.assertEqual(self.meter.write.call_count, 3)

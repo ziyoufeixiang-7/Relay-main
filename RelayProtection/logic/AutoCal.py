@@ -393,8 +393,15 @@ class AutoCal:
         # Primary dialect uses bare commands. FUNC1? alone cannot distinguish
         # the mA input from the high-current input. RANGE takes an index.
         index = {"5": 5, "10": 6}[limit]
-        last_range = None
-        for command in (f"CONF:CURR:{mode} {limit}", f"CONF:CURR:{mode} AUTO"):
+        reply = ""
+        # Some firmware may accept a primary function selector but ignore
+        # CONF. Try these only for mode mismatch, never for a range-only error.
+        selectors = ('FUNC1 "CURR"', 'FUNC1 "CURR DC"') if mode == "DC" else ('FUNC1 "CURR AC"',)
+        commands = (f"CONF:CURR:{mode} {limit}", f"CONF:CURR:{mode} AUTO", *selectors)
+        for command in commands:
+            if command in selectors and self._mpFunctionMatches(reply, "CURR", mode):
+                break
+            last_range = None
             self._checkStop()
             self._dmm.write(command)
             for _ in range(4):
