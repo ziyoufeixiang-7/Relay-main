@@ -60,7 +60,7 @@ class MpTests(unittest.IsolatedAsyncioTestCase):
 
     @patch("logic.AutoCal.time.sleep")
     def test_commands_and_scalar(self, sleep):
-        for kind, mode in [("VOLT", "AC"), ("CURR", "DC")]:
+        for kind, mode in [("VOLT", "AC"), ("VOLT", "DC")]:
             command = f":CONF:{kind}:{mode} 5"
             self.meter.query.side_effect = [f'"{kind} {mode}"', "0", "-1.23E-2"]
             self.a._configureDmm([command], mode == "AC")
@@ -72,7 +72,7 @@ class MpTests(unittest.IsolatedAsyncioTestCase):
     @patch("logic.AutoCal.time.sleep")
     def test_invalid_readings(self, sleep):
         for raw in ["0.1,50", "OL", "9.9E37", "nan", "inf", "1.2 mV", "12"]:
-            self.meter.query.side_effect = ["DCI", raw]
+            self.meter.query.side_effect = ["DCI", "DCI", "5 A", raw]
             with self.assertRaises(ValueError):
                 self.a._configureDmm([":CONF:CURR:DC 5"], False)
 
@@ -98,6 +98,58 @@ class MpTests(unittest.IsolatedAsyncioTestCase):
         self.meter.query.side_effect = ['"VOLT AC"', "0"] + ["3.75E-2"] * 8
         commands = self.a._commands(1, 0, True, 0.5)
         with patch("logic.AutoCal.time.sleep"), patch("logic.AutoCal.asyncio.sleep", new=AsyncMock()):
-            result = await self.a._measurePoint(1, 0, True, 0.5, commands, settle_sec=0, sample_sec=1e-6)
+            result = await self.a._measurePoint(1, 0, True, 0.5, commands, settle_sec=0, sample_sec=1e-12)
         self.assertEqual(result[:3], (0.5, 0, 5))
         self.assertEqual(self.meter.query.call_args.args, ("MEAS1?",))
+
+    @patch("logic.AutoCal.time.sleep")
+    def test_ib_stale_ac_then_dc(self, sleep):
+        self.meter.query.side_effect = ["CURR AC", "CURR AC", "CURR", "CURR", '"5.000 A"', "0"]
+        self.a._configureDmm([":CONF:CURR:DC 5"], False)
+        self.assertEqual([c.args[0] for c in self.meter.write.call_args_list],
+                         ["CONF:CURR:DC 5", "RANGE 5"])
+
+    @patch("logic.AutoCal.time.sleep")
+    def test_ib_retry_mode_before_range(self, sleep):
+        self.meter.query.side_effect = ["CURR AC"] * 4 + ["CURR DC", "CURR DC", "5A", "0"]
+        self.a._configureDmm([":CONF:CURR:DC 5"], False)
+        self.assertEqual([c.args[0] for c in self.meter.write.call_args_list],
+                         ["CONF:CURR:DC 5", "CONF:CURR:DC AUTO", "RANGE 5"])
+
+    @patch("logic.AutoCal.time.sleep")
+    def test_10a_index_and_slow_range(self, sleep):
+        self.meter.query.side_effect = ["CURR AC", "CURR AC", "500 mA", "CURR AC", "10 A", "0"]
+        self.a._configureDmm([":CONF:CURR:AC 10"], True)
+        self.meter.write.assert_called_with("RANGE 6")
+
+    async def test_wrong_function_or_milliamp_range_never_energizes(self):
+        for replies in [["CURR AC"] * 8, (["CURR"] + ["CURR", "500 mA"] * 4) * 2]:
+            self.a._acceptDmm(IDN)
+            self.a._dmm = self.meter = Mock()
+            self.a._setAmplifier.reset_mock()
+            self.a._resetFpga = AsyncMock()
+            self.a._outputDc = AsyncMock()
+            self.meter.query.side_effect = replies
+            with patch("logic.AutoCal.time.sleep"), self.assertRaisesRegex(RuntimeError, "expected CURR:DC"):
+                await self.a._measurePoint(3, 1, False, 0, [":CONF:CURR:DC 5"])
+            self.a._setAmplifier.assert_called_once_with(False)
+            self.assertNotIn("MEAS1?", [c.args[0] for c in self.meter.query.call_args_list])
+
+    async def test_ia_fails_early_on_persistent_zero(self):
+        self.a._resetFpga = self.a._outputAc = AsyncMock()
+        self.a._sendStatus = Mock()
+        self.meter.query.side_effect = ["CURR AC", "CURR AC", "5A"] + ["0.000000E+00"] * 165
+        with patch("logic.AutoCal.time.sleep"), patch("logic.AutoCal.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaisesRegex(ValueError, "10 A/COM"):
+                await self.a._measurePoint(1, 1, True, 0.5, [":CONF:CURR:AC 5"], settle_sec=0)
+        self.assertEqual(self.meter.query.call_count, 14)
+        self.a._setAmplifier.assert_called_with(False)
+
+    async def test_direct_dc_zero_point_valid(self):
+        self.a._resetFpga = self.a._outputDc = AsyncMock()
+        self.a._sendStatus = Mock()
+        self.meter.query.side_effect = ["CURR", "CURR", "5 A"] + ["0"] * 6
+        with patch("logic.AutoCal.time.sleep"), patch("logic.AutoCal.asyncio.sleep", new=AsyncMock()):
+            result = await self.a._measurePoint(3, 1, False, 0, [":CONF:CURR:DC 5"],
+                                                settle_sec=0, sample_sec=1e-12)
+        self.assertEqual(result[:3], (0, 0, 5))

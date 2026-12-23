@@ -365,22 +365,66 @@ class AutoCal:
         function, limit = command.split()
         _, _, quantity, mode = function.split(":")
         read_command = self._mpReadCommand()
-        self._dmm.write(command)
-        time.sleep(0.5)
-        query = "FUNC1?" if read_command == "MEAS1?" else ":CONF?"
-        reply = self._dmm.query(query).strip().strip('"').upper()
-        if query == ":CONF?":
-            # Standard response can include a range and resolution.
-            reply = reply.replace('"', '').replace(',', ' ').split()[0]
-        actual = "".join(reply.split()).replace(":", "")
-        allowed = {quantity + mode, mode + ("V" if quantity == "VOLT" else "I")}
-        if mode == "DC":
-            allowed.add(quantity)
-        if actual not in allowed:
-            raise ValueError(f"MP730889 expected {quantity}:{mode}, got {reply!r}")
+        if quantity == "CURR" and read_command == "MEAS1?":
+            self._selectMpCurrent(mode, limit)
+        else:
+            self._dmm.write(command)
+            time.sleep(0.5)
+            query = "FUNC1?" if read_command == "MEAS1?" else ":CONF?"
+            reply = self._dmm.query(query).strip().strip('"').upper()
+            if query == ":CONF?":
+                # Standard response can include a range and resolution.
+                reply = reply.replace('"', '').replace(',', ' ').split()[0]
+            if not self._mpFunctionMatches(reply, quantity, mode):
+                raise ValueError(f"MP730889 expected {quantity}:{mode}, got {reply!r}")
         self._mpLimit = float(limit)
         # Confirm scalar query support before enabling the amplifier.
         self._readDmm(read_command)
+
+    @staticmethod
+    def _mpFunctionMatches(reply, quantity, mode):
+        actual = "".join(reply.strip().strip('"').upper().split()).replace(":", "")
+        allowed = {quantity + mode, mode + ("V" if quantity == "VOLT" else "I")}
+        if mode == "DC":
+            allowed.add(quantity)
+        return actual in allowed
+
+    def _selectMpCurrent(self, mode, limit):
+        # Primary dialect uses bare commands. FUNC1? alone cannot distinguish
+        # the mA input from the high-current input. RANGE takes an index.
+        index = {"5": 5, "10": 6}[limit]
+        last_range = None
+        for command in (f"CONF:CURR:{mode} {limit}", f"CONF:CURR:{mode} AUTO"):
+            self._checkStop()
+            self._dmm.write(command)
+            for _ in range(4):
+                time.sleep(0.3)
+                self._checkStop()
+                reply = self._dmm.query("FUNC1?").strip()
+                if self._mpFunctionMatches(reply, "CURR", mode):
+                    break
+            else:
+                logger.warning("MP730889 %s still reports %r", command, reply)
+                continue
+            self._checkStop()
+            self._dmm.write(f"RANGE {index}")
+            for _ in range(4):
+                time.sleep(0.3)
+                self._checkStop()
+                reply = self._dmm.query("FUNC1?").strip()
+                if not self._mpFunctionMatches(reply, "CURR", mode):
+                    continue
+                last_range = self._dmm.query("RANGE?").strip().strip('"')
+                unit = "".join(last_range.upper().split())
+                logger.info("MP730889 %s, RANGE %d: FUNC1=%r RANGE=%r", command, index, reply, last_range)
+                if unit.endswith("A"):
+                    try:
+                        if float(unit[:-1]) == float(limit):
+                            return
+                    except ValueError:
+                        pass  # e.g. 500mA must never be treated as 500 A
+        raise ValueError(f"MP730889 expected CURR:{mode} {limit} A, got FUNC1={reply!r}, "
+                         f"RANGE={last_range!r}; check Run/Stop and 10 A input")
 
     def _configureConfRead(self, commands, is_ac):
         # Shared SCPI configuration for 3441x, L4411A and six-and-a-half digit Truevolt.
@@ -808,6 +852,9 @@ class AutoCal:
         last_raw = None
         last_error = None
         nonpositive_count = 0
+        check_current = (self._dmmModel == "MP730889" and measurement_mode == "current_direct"
+                         and amplitude != 0)
+        missing_current = 0
         polls = not_ready = 0
         started = time.monotonic()
         # 20 PLC/auto-zero and USB latency can yield fewer than five readings
@@ -839,6 +886,14 @@ class AutoCal:
                 if is_ac:
                     nonpositive_count += sum(value <= 0 for value in values)
                     values = [value for value in values if value > 0]
+                if check_current:
+                    # DC zero is a legitimate calibration point only at zero output.
+                    if not values or values[0] == 0:
+                        missing_current += 1
+                        samples.clear()  # Never fit across a break in the loop.
+                        values = []
+                    else:
+                        missing_current = 0
                 samples.extend(values)
                 if dm3068:
                     logger.debug("DM3068 ch=%s poll=%d valid=%d raw=%r wait_ms=%.0f",
@@ -865,6 +920,12 @@ class AutoCal:
                                        "output disabled, VISA session closed") from exc
                 logger.warning("DMM read error: %s; raw=%r; %s", context, last_raw, last_error)
                 value = None
+            if missing_current >= 10:
+                self._setAmplifier(False)
+                raise ValueError(
+                    f"MP730889 ch={details['ch']} {amplitude:g} A: no current for 10 samples; "
+                    f"output disabled. Check 10 A/COM, selected phase, current loop, fuse and Run/Stop. "
+                    f"Last reading={last_raw!r}; {context}")
             fraction = min(1.0, (time.monotonic() - started) / sample_sec)
             self._sendStatus(min(99, int(progress_start + progress_span * fraction)), value, **details)
             await asyncio.sleep(delay)
