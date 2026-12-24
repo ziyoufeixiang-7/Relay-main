@@ -133,6 +133,16 @@ class ApiLineTest(BaseApi):
         self._tests = params.get("tests", [])
         self._payload = params.get("payload", {})
 
+        # 在调度节点前检查整组转换方向，旧报文和其他线路试验维持原规则。
+        for test in self._tests:
+            if int(test.get("type", 0)) != 6:
+                continue
+            for point in test.get("points", []):
+                if "ft2" in point and "dir2" in point:
+                    for value in (test.get("dir", 0), point["dir2"]):
+                        if isinstance(value, bool) or value not in (0, 1, "0", "1"):
+                            raise ValueError("整组试验故障方向必须为 0 或 1")
+
         sys_cfg = self._payload.get("sys", {})
         self._v_rated = float(sys_cfg.get("v", 57.735))
         self._f = float(sys_cfg.get("f", 50.0))
@@ -455,7 +465,8 @@ class ApiLineTest(BaseApi):
         # 出口统一：跳闸 → 9，超时 → 9（转换故障跳闸即三跳终结，不再重合）。
         # after==0 时维持非全相开极。
         if has_tr:
-            n7 = self._node(self._state_fault(p2, direction, open_phase=open_ph))
+            direction2 = int(p.get("dir2", direction)) if self._test_type == 6 else direction
+            n7 = self._node(self._state_fault(p2, direction2, open_phase=open_ph))
             n7.diMatchMask = self._trip_mask(ft2) | DI_REF_PREV
             n7.diMatchId = PARK
             n7.timeoutMs, n7.timeoutId = time2, PARK
