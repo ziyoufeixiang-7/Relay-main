@@ -179,6 +179,9 @@ class IntegratedGateway(Gateway):
                 self.events.task_done()
 
     async def _commands(self, ws):
+        if ws.request.path in {'/local-system', '/local-system/test'}:
+            await self._local_system(ws)
+            return
         if ws.request.path in LOCALE_ENDPOINTS:
             await self._local_locale(ws)
             return
@@ -186,6 +189,36 @@ class IntegratedGateway(Gateway):
             await ws.close(code=1008, reason='Unknown endpoint')
             return
         await self.handler(ws)
+
+    async def _local_system(self, ws):
+        port = ws.local_address[1]
+        if not ipaddress.ip_address(ws.remote_address[0]).is_loopback or ws.request.headers.get('Origin') not in {
+                None, 'null', 'file://', f'http://127.0.0.1:{port}', f'http://localhost:{port}', f'http://[::1]:{port}'}:
+            await ws.close(code=1008, reason='Local service only')
+            return
+        try:
+            async with asyncio.timeout(3):
+                raw = await ws.recv()
+            request = json.loads(raw) if len(raw) <= 16384 else None
+            if not isinstance(request, dict) or request.get('action') not in ('read', 'save'):
+                raise ValueError('Invalid system preference request')
+            path = self.locale_directory / ('test-system.json' if ws.request.path.endswith('/test') else 'system.json')
+            async with self.locale_lock:
+                if request['action'] == 'save':
+                    value = request.get('system')
+                    if not isinstance(value, dict):
+                        raise ValueError('Invalid system preferences')
+                    json.dumps(value, allow_nan=False)
+                    await asyncio.to_thread(save_local_locale, path, value)
+                else:
+                    try:
+                        value = json.loads(await asyncio.to_thread(path.read_text, encoding='utf-8'))
+                    except FileNotFoundError:
+                        value = None
+            await ws.send(json.dumps({'system': value}))
+        except (OSError, ValueError, TimeoutError):
+            with contextlib.suppress(ConnectionClosed):
+                await ws.send('{"error":"system_unavailable"}')
 
     async def _local_locale(self, ws):
         origin = ws.request.headers.get('Origin')

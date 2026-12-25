@@ -138,6 +138,26 @@ class IntegratedTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(gateway.clients, {})
                     self.gateway.dispatcher.HandleCommand.assert_not_awaited()
 
+    async def test_system_preferences_restart_and_isolation(self):
+        async def monitor():
+            await asyncio.Future()
+        async def request(endpoint, action, system=None):
+            async with connect(url + endpoint, origin='null') as ws:
+                await ws.send(json.dumps(dict(action=action, system=system)))
+                return json.loads(await ws.recv())
+        with TemporaryDirectory() as directory:
+            for restarting in (False, True):
+                gateway = IntegratedGateway(require_enrollment=False, host='127.0.0.1', port=0)
+                gateway.locale_directory = Path(directory)
+                gateway.dispatcher = self.gateway.dispatcher
+                gateway.address_loop = gateway.hardware_loop = gateway.watchdog = monitor
+                async with gateway.StartServer() as server:
+                    url = f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}'
+                    if not restarting:
+                        self.assertEqual(await request('/local-system', 'save', {'ratedIe': 1}), {'system': {'ratedIe': 1}})
+                    self.assertEqual(await request('/local-system', 'read'), {'system': {'ratedIe': 1}})
+                    self.assertEqual(await request('/local-system/test', 'read'), {'system': None})
+
     async def test_legacy_local_cannot_bypass_lease_and_remote_never_sends_raw(self):
         await self.action(self.local, 'remote_enable')
         await self.action(self.phone, 'claim')
