@@ -28,7 +28,7 @@
         "z": {"value": 1, "angle": 90}, "limit": 1000,
         "kl": {"formula": 0, "p1": 0.667, "p2": 0}
       },
-      "ctrl": {"pt": 0, "ct": 0, "cb": {"sim": true, "trip": 20, "close": 20}},
+      "ctrl": {"recloseTest": false, "pt": 0, "ct": 0, "cb": {"sim": true, "trip": 20, "close": 20}},
       "di": {"A": 2, "B": 2, "C": 2, "R": 3},
       "do": {"init": 5, "mode": 1, "flipAll": {"delay": 20, "hold": 50}}
     }
@@ -47,37 +47,14 @@
 ## 状态与开关量
 
 1. 节点 1 稳态，节点 2 振荡，节点 3 故障。每段 N 个采样点编为基准值和 N−1 个增量，单点用静态节点计时。故障时间为零时直接进入故障。更新使用 value_update.static，通道 0/1/2 和 6/7/8，层 0 为 [0, Hz]，层 1 为 [峰值, 角度]。
-2. di 的 A、B、C、R 对应低四位，上升沿有效。1 记三跳，2 记对应相，R 固定 3。纯振荡仅记录动作。故障时按 ctrl.cb.trip 延时至首个满足条件的采样点分闸。sim 关闭时 trip、close 均为 0。
+2. di 的 A、B、C、R 对应低四位，上升沿有效。1 记三跳，2 记对应相，R 固定 3。ctrl.recloseTest 为布尔值，缺省 false。稳态、振荡、故障首个跳闸帧内的有效相同时记时并立即请求停机。仅当启用故障且 recloseTest=true 时，故障阶段跳闸才进入模拟分闸，按 cb.trip 延时。cb.sim 仅控制延时。R 只在分闸等待期间有效。重合后再次跳闸记录 secondTrip 并停机。
 3. 节点 4 将动作相电流置零，健全相取起始角负荷电流，母线 PT 输出额定相电压，线路 PT 将断开相电压置零。分闸后等待 1000 ms，有重合信号则经节点 7 延时 close 后进入节点 5，按起始角恢复 100 ms。节点 6 触发终止。
 4. do.init 为 8 位初始掩码。mode 0 在分闸时全部翻转，重合时恢复。mode 1 在故障开始后 flipAll.delay 翻转，保持 hold 后恢复。delay 小于 limit，hold 为正，二者之和不得超过 65535 ms。停机时引擎复位开出。
 
 ## 结果与停止
 
-发送 `{"cmd":"stop"}` 可人工停止。结束时先发送单条 report，再由引擎发送 stop。启用故障以故障首帧为零点，纯振荡以振荡首帧为零点。仅记录各接点首次有效动作，时间单位 ms，未动作填 null。启动失败通过 error.msg 返回。
+发送 `{"cmd":"stop"}` 可人工停止。结束时先发送单条 report，再由引擎发送 stop。timeBase 为 pre、swing、fault，分别按实际动作所在的稳态、振荡、故障首帧起算。重合和二次跳闸沿用故障零点。仅记录各接点首次有效动作，时间单位 ms，未动作填 null。启动失败通过 error.msg 返回。
 
 ```json
-{"module":"power_swing_test","type":"report","data":{"id":1,"faultEnabled":false,"timeBase":"swing","timeUnit":"ms","reason":"completed","completedCycles":5,"tripA":23.1,"tripB":null,"tripC":null,"reclose":null,"postAccel":null}}
+{"module":"power_swing_test","type":"report","data":{"id":1,"tripA":23.1,"tripB":null,"tripC":null,"reclose":null,"postAccel":null}}
 ```
-
-### 功率振荡报告补充字段
-
-保留 id、tripA、tripB、tripC、reclose 和 postAccel。以实际到达的硬件节点为准，未到计时起点不推算动作时间。
-
-| data 字段 | 类型 | 含义 |
-|---|---|---|
-| timeBase | string 或 null | swing 振荡开始、fault 故障开始、null 尚未到达所选起点 |
-| timeUnit | string | 固定 ms。结果视图与报告除以 1000 显示秒，保留六位小数。0 为实际动作，null 显示横线 |
-| reason | string | completed 振荡完成、faultTimeout 故障超时、tripped 已跳闸、reclosed 已重合闸、stopped 停止 |
-| completedCycles | integer | 已完成的整振荡周期数，故障后不再累计 |
-
-无故障只显示跳 A/B/C，启用故障时另显示重合 R 和第 2 次跳 A/B/C。阻抗图根据启动时的模型和特性绘制，非实测录波。以母线为原点、CT 指向线路时，端点为 −Zm 和 ZL + Zn，CT 反向时坐标整体取反。锚点是用户选点，不作为动作位置。旧报文缺省 timeBase 时沿用启动时的故障使能设置。
-
-### 故障报告字段
-
-| data 字段 | 类型 | 返回条件与含义 |
-|---|---|---|
-| faultEnabled | boolean | 必填，启动时是否配置故障 |
-| secondTrip | object | 仅配置故障时返回。tripA、tripB、tripC 为重合 R 后各相首次有效新上升沿距故障起点的毫秒数，未捕获为 null。与首次跳闸共用时间基准，不使用 postAccel 替代 |
-| faultPhasors | array | 仅配置故障时返回。依次为 Uka、Ukb、Ukc、Ika、Ikb、Ikc，每项包含 re、im 两个数，单位为 V、A 有效值。由模型按设定故障时刻计算，非实测量。提前停止也可提供模型值，实际是否进入故障以 timeBase 为准 |
-
-第二次跳闸仅统计试验结束前的开入变化，不延长输出或触发第二次故障。兼容旧设备时缺失的时间显示横线。

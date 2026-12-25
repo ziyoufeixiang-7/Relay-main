@@ -31,6 +31,9 @@ class ApiPowerSwingTest(BaseApi):
     def _onSetup(self, params):
         self.started = False
         payload = params["payload"]
+        self.reclose_test = payload.get("ctrl", {}).get("recloseTest", False)
+        if type(self.reclose_test) is not bool or (self.reclose_test and not payload.get("fault")):
+            raise ValueError("重合闸测试须启用故障并传入布尔开关")
         self.frontend = "motion" in payload["swing"] or "ratio" in payload["model"]
         self.manual = None
         self.outputs = None
@@ -82,10 +85,12 @@ class ApiPowerSwingTest(BaseApi):
         self.has_fault = fault is not None
         self.times = dict(id=1, tripA=None, tripB=None, tripC=None, reclose=None, postAccel=None)
         self.open_mask = 0
-        self.reclose_ts = None
-        self.second_trip = dict(tripA=None, tripB=None, tripC=None)
         self.swing_ts = self.fault_ts = self.trip_ts = None
         self.node = None
+        self.stages = {}
+        self.finishing = False
+        self.time_base = None
+        self.second_trip = dict(tripA=None, tripB=None, tripC=None)
         self.reason = "stopped"
         self.progress = 0
         self.statics = {str(k): v for k, v in params.get("statics", {}).items()}
@@ -109,6 +114,7 @@ class ApiPowerSwingTest(BaseApi):
             nodes[SWING] = self._sweep(0, self.at, FAULT if limit else DONE)
         if limit:
             nodes[FAULT] = self._sweep(self.at, limit, DONE, faulted=True)
+        if self.reclose_test:
             nodes[OPEN] = self._open_node(7)
             nodes[CLOSED] = self._static(self._physical(*self.model.sample(0)), self.close_ms, DONE)
             if self.close_delay:
@@ -118,7 +124,7 @@ class ApiPowerSwingTest(BaseApi):
             nodes[first].doActions = [initial_do]
             if pulse:
                 nodes[FAULT].doActions = (nodes[FAULT].doActions or []) + pulse
-            elif limit:
+            elif self.reclose_test:
                 nodes[CLOSED].doActions = [initial_do]
         self.di = self.ctrl.di
         self.initial_di = self.di
@@ -182,7 +188,12 @@ class ApiPowerSwingTest(BaseApi):
     def onUpdate(self, nodeId, tick, hw_ts):
         if not getattr(self, "started", False):
             return
+        if self.finishing:
+            return
+        if tick == 0:
+            self.stages[nodeId] = hw_ts
         if nodeId == DONE:
+            self.finishing = True
             if self.node == FAULT:
                 self.progress += self.step
             self.reason = {SWING: "completed", FAULT: "faultTimeout",
@@ -206,71 +217,84 @@ class ApiPowerSwingTest(BaseApi):
             if self.ctrl.upsertNodes({OPEN: self._open_node(self.open_mask)}):
                 self.ctrl.trigNode(OPEN)
 
+    def _finish_trip(self, base):
+        self.time_base = base
+        self.reason = "tripped"
+        self.finishing = True
+        self.ctrl.trigNode(STOP)
+
     def onDi(self, di, hw_ts):
-        if not getattr(self, "started", False):
+        if not getattr(self, "started", False) or self.finishing:
             return
         changed = di ^ self.di
         self.di = di
-        previous_mask = self.open_mask
+        # Debounce compensation can move an edge back across a stage boundary.
+        for stage, name in ((FAULT, "fault"), (SWING, "swing"), (PRE, "pre")):
+            action_ms = elapsed(hw_ts, self.stages.get(stage))
+            if action_ms is not None:
+                break
+        else:
+            return
+
+        phases = set()
+        reclose = False
         for bit, item in self.inputs.items():
             if not changed & (1 << bit):
                 continue
-            active = (di >> bit) & 1 == item["activeLevel"]
             role = item["role"]
-            self.events.append(dict(bit=bit, role=role, active=active, hwTs=hw_ts,
-                                    swingMs=elapsed(hw_ts, self.swing_ts),
-                                    faultMs=elapsed(hw_ts, self.fault_ts)))
+            active = (di >> bit) & 1 == item["activeLevel"]
+            if not self.frontend:
+                self.events.append(dict(bit=bit, role=role, active=active, hwTs=hw_ts,
+                                        swingMs=elapsed(hw_ts, self.swing_ts),
+                                        faultMs=elapsed(hw_ts, self.fault_ts)))
             if not active:
                 continue
-            action_ms = elapsed(hw_ts, self.fault_ts if self.has_fault else self.swing_ts)
-            if action_ms is None:
-                continue
-            roles = ("tripA", "tripB", "tripC") if role == "tripABC" else (role,)
-            # A new rising edge after the reclose contact belongs to stage two.
-            # All reported times use the same fault origin.
-            if self.frontend and self.has_fault and self.reclose_ts is not None and role.startswith("trip"):
-                if hw_ts != self.reclose_ts and elapsed(hw_ts, self.reclose_ts) is not None:
-                    for key in roles:
-                        if self.second_trip[key] is None:
-                            self.second_trip[key] = round(action_ms, 3)
-                continue
-            if self.has_fault and role == "reclose" and self.node == OPEN and self.reclose_ts is None:
-                self.reclose_ts = hw_ts
-            for key in roles:
-                if key in self.times and self.times[key] is None:
-                    self.times[key] = round(action_ms, 3)
-                if key.startswith("trip"):
-                    self.open_mask |= 1 << "ABC".index(key[-1])
-            if (self.node == FAULT and role.startswith("trip") and self.trip_ts is None
-                    and elapsed(hw_ts, self.fault_ts) is not None):
+            if role == "reclose":
+                reclose = True
+            elif role == "tripABC":
+                phases.update("ABC")
+            elif role.startswith("trip"):
+                phases.add(role[-1])
+
+        second = self.node == CLOSED and elapsed(hw_ts, self.stages.get(CLOSED)) is not None
+        times = self.second_trip if second else self.times
+        previous_mask = self.open_mask
+        for phase in phases:
+            key = "trip" + phase
+            if times[key] is None:
+                times[key] = round(action_ms, 3)
+            self.open_mask |= 1 << "ABC".index(phase)
+
+        if phases and (not self.reclose_test or stage != FAULT or second):
+            self._finish_trip(name)
+            return
+        if self.node == FAULT and phases:
+            if self.trip_ts is None:
                 self.trip_ts = hw_ts
-            if self.node == OPEN and role == "reclose":
-                self.ctrl.trigNode(CLOSING if self.close_delay else CLOSED)
-        if self.node == FAULT:
             self._check_trip(hw_ts)
-        elif self.node == OPEN and previous_mask != self.open_mask and self.times["reclose"] is None:
-            node = self._open_node(self.open_mask)
-            node.doActions = None
-            if self.ctrl.upsertNodes({OPEN: node}):
-                self.ctrl.trigNode(OPEN)
+        elif self.node == OPEN:
+            if reclose and elapsed(hw_ts, self.stages[OPEN]) is not None and self.times["reclose"] is None:
+                self.times["reclose"] = round(action_ms, 3)
+                self.ctrl.trigNode(CLOSING if self.close_delay else CLOSED)
+            elif previous_mask != self.open_mask and self.times["reclose"] is None:
+                node = self._open_node(self.open_mask)
+                node.doActions = None
+                if self.ctrl.upsertNodes({OPEN: node}):
+                    self.ctrl.trigNode(OPEN)
 
     def _onStop(self):
         if getattr(self, "started", False):
             self.started = False
             if self.frontend:
-                # Report only a reference actually observed by the engine.
-                reference = ("fault" if self.fault_ts is not None else None) if self.has_fault else (
-                    "swing" if self.swing_ts is not None else None)
-                completed = self.cycles if self.reason == "completed" else min(
-                    self.cycles, min(self.at, self.progress) // self.period)
-                report = dict(self.times, timeBase=reference, timeUnit="ms",
-                              reason=self.reason, completedCycles=completed, faultEnabled=self.has_fault)
-                if self.has_fault:
-                    report["secondTrip"] = self.second_trip.copy()
-                    voltages, currents = self.model.sample(self.at, True)
-                    report["faultPhasors"] = [dict(re=v.real, im=v.imag) for v in voltages + currents]
-                self.ctrl.sendReport(report)
+                base = self.time_base
+                if base is None:
+                    base = "fault" if self.fault_ts is not None else "swing" if self.swing_ts is not None else None
+                self.times.update(reason=self.reason, timeBase=base, faultEnabled=self.has_fault,
+                                  recloseTest=self.reclose_test)
+                if self.reclose_test:
+                    self.times["secondTrip"] = self.second_trip
+                self.ctrl.sendReport(self.times)
                 return
             completed = self.cycles if self.reason == "completed" else self.progress // self.period
             self.ctrl.sendReport(dict(reason=self.reason, cycles=completed, initialDi=self.initial_di,
-                                      swingTs=self.swing_ts, faultTs=self.fault_ts, events=self.events))
+                                      swingTs=self.swing_ts, faultTs=self.fault_ts, events=self.events, **self.times))

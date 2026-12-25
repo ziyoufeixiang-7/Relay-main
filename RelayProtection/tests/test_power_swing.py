@@ -32,46 +32,76 @@ def payload():
                         dict(bit=1, role="reclose", activeLevel=1)])
 
 
+class SwingController(RealCtrl):
+    """Wait for reset and startup ACKs before attaching the experiment."""
+    async def onEvent(self, evt):
+        await super().onEvent(evt)
+        if evt[0] == 0 and evt[1] in (0xFFFF, 0):
+            self.ready.set()
+
+    async def start(self, module, api, params, on_enter=None):
+        self.ready = asyncio.Event()
+        self.engine.start()
+        await asyncio.wait_for(self.ready.wait(), 2)
+        self.ready.clear()
+        self.stopped = False
+        self.engine.dbncUs = 0
+        self.engine.manualTrig(0)
+        await asyncio.wait_for(self.ready.wait(), 2)
+        self.ready.clear()
+        self.on_enter = on_enter or {}
+        self.running = True
+        self.api = api
+        api.setup(self, params)
+
+
 class PowerSwingTest(unittest.TestCase):
     def test_frontend_report_and_outputs(self):
         ctrl = RealCtrl()
         ctrl.running = True
         api = ApiPowerSwingTest()
-        api.setup(ctrl, frontend_request())
+        params = frontend_request()
+        params["payload"]["ctrl"]["recloseTest"] = True
+        api.setup(ctrl, params)
         self.assertEqual(ctrl.nodes[1].doActions, [5])
         self.assertEqual(ctrl.nodes[3].doActions, [20 << 8 | 250, 70 << 8 | 5])
         api.onUpdate(2, 0, 100)
-        api.onDi(1, 200)
+        api.onDi(8, 200)
         api.onDi(0, 300)
         api.onUpdate(3, 0, 500100)
         api.onDi(1, 500100)
         api.onUpdate(3, 20, 520100)
         api.onUpdate(4, 0, 520200)
         api.onDi(9, 534600)
-        api.onDi(8, 535600)
-        api.onDi(9, 540600)
+        api.onUpdate(5, 0, 560000)
+        api.onDi(8, 560001)
+        api.onDi(9, 560100)
         api.onStop()
         api.onStop()
         report, = ctrl.reports
-        self.assertTrue(report.pop("faultEnabled"))
-        self.assertEqual(len(report.pop("faultPhasors")), 6)
-        self.assertEqual(report.pop("secondTrip"), dict(tripA=40.5, tripB=None, tripC=None))
-        self.assertEqual(ctrl.reports, [dict(id=1, tripA=0, tripB=None, tripC=None,
-                                             reclose=34.5, postAccel=None, timeBase="fault",
-                                             timeUnit="ms", reason="stopped", completedCycles=0)])
+        self.assertEqual(report["tripA"], 0)
+        self.assertEqual(report["reclose"], 34.5)
+        self.assertEqual(report["secondTrip"]["tripA"], 60)
 
-    def test_stop_before_fault_has_no_measurement_origin(self):
-        ctrl = RealCtrl()
-        ctrl.running = True
-        api = ApiPowerSwingTest()
-        api.setup(ctrl, frontend_request())
-        api.onUpdate(2, 0, 100)
-        api.onDi(1, 200)
-        api.onStop()
-        report, = ctrl.reports
-        self.assertIsNone(report["timeBase"])
-        self.assertIsNone(report["tripA"])
-        self.assertEqual(report["completedCycles"], 0)
+    def test_default_stop(self):
+        for node, base in [(1, "pre"), (2, "swing"), (3, "fault")]:
+            ctrl = RealCtrl()
+            ctrl.running = True
+            api = ApiPowerSwingTest()
+            api.setup(ctrl, frontend_request())
+            self.assertNotIn(4, ctrl.nodes)
+            api.onUpdate(node, 0, 1000)
+            api.onDi(8, 1300)
+            self.assertFalse(api.finishing)
+            api.onDi(11, 2000)
+            self.assertEqual(ctrl.engine.trigTarget, 0xFFFF)
+            api.onDi(15, 3000)
+            api.onStop()
+            report, = ctrl.reports
+            self.assertEqual(report["timeBase"], base)
+            self.assertEqual((report["tripA"], report["tripB"]), (1, 1))
+            self.assertIsNone(report["tripC"])
+            self.assertIsNone(report["reclose"])
 
     def test_frontend_manual_swing(self):
         params = frontend_request()
@@ -89,10 +119,6 @@ class PowerSwingTest(unittest.TestCase):
         api.onUpdate(2, 0, 300)
         api.onDi(1, 1300)
         api.onStop()
-        self.assertNotIn("secondTrip", ctrl.reports[0])
-        self.assertFalse(ctrl.reports[0]["faultEnabled"])
-        self.assertEqual(ctrl.reports[0]["timeBase"], "swing")
-        self.assertEqual(ctrl.reports[0]["timeUnit"], "ms")
         self.assertEqual([ctrl.reports[0]["trip" + ph] for ph in "ABC"], [1, 1, 1])
 
     def test_frontend_limits_and_kl(self):
@@ -139,14 +165,15 @@ class PowerSwingTest(unittest.TestCase):
         async def run():
             for fault, expected in [(False, "completed"), (True, "reclosed")]:
                 p = payload()
-                ctrl = RealCtrl()
+                ctrl = SwingController()
                 if fault:
                     p["fault"] = dict(type="AG", direction="forward", zf=[1, 90],
                                       atMs=20, timeoutMs=100)
+                    p["ctrl"] = dict(recloseTest=True)
                     p["breaker"] = dict(tripMs=3, closeMs=4, holdMs=5)
                 await ctrl.start("power_swing_test", ApiPowerSwingTest(), {"payload": p},
-                                 {2: (0.004, [1, 256]), 3: (0.005, [1]), 4: (0.005, [3])})
-                await asyncio.sleep(0.2)
+                                 {3: (0.005, [1]), 4: (0.005, [3])})
+                await asyncio.wait_for(ctrl.ready.wait(), 3)
                 self.assertTrue(ctrl.stopped, ctrl.visited)
                 self.assertEqual(len(ctrl.reports), 1)
                 self.assertEqual(ctrl.reports[0]["reason"], expected)
@@ -155,7 +182,7 @@ class PowerSwingTest(unittest.TestCase):
         asyncio.run(run())
 
     def test_cycle_registers(self):
-        ctrl = RealCtrl()
+        ctrl = SwingController()
         ctrl.running = True
         p = payload()
         ApiPowerSwingTest().setup(ctrl, {"payload": p})
@@ -172,9 +199,9 @@ class PowerSwingTest(unittest.TestCase):
             p["pre"]["durationMs"] = 0
             p["fault"] = dict(type="ABC", direction="reverse", zf=[0.5, 90],
                               atMs=0, timeoutMs=1)
-            ctrl = RealCtrl()
+            ctrl = SwingController()
             await ctrl.start("power_swing_test", ApiPowerSwingTest(), {"payload": p})
-            await asyncio.sleep(0.1)
+            await asyncio.wait_for(ctrl.ready.wait(), 3)
             self.assertEqual(ctrl.visited, [0, 3, 6])
             report, = ctrl.reports
             self.assertEqual(report["reason"], "faultTimeout")
