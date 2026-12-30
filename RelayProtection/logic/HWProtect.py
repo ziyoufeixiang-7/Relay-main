@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from utils.SysLogger import GetLogger
 from logic.FPGACodec import HWConfig
@@ -20,6 +21,11 @@ class HWProtect:
         self.engineCtrl = None
         self.pinAmpEnable = None
         self.pinBeep = None
+        self.pinHwFault = None
+        self._outputLock = threading.Lock()
+        self._tripPending = False
+        self._gpioReady = False
+        self.tripSequence = 0
         self.ampEnabled = False
         self._beepTask = None
         self.loop = asyncio.get_running_loop()
@@ -29,25 +35,32 @@ class HWProtect:
             try:
                 self.pinAmpEnable = DigitalOutputDevice(GPIO_AMP_ENABLE, active_high=True, initial_value=False)
                 self.pinBeep = DigitalOutputDevice(GPIO_BEEP, active_high=True, initial_value=False)
-                self.pinHwFault = DigitalInputDevice(GPIO_HW_FAULT, pull_up=True, bounce_time=0.1)
-                self.pinHwFault.when_activated = lambda: self._TriggerProtection("HARDWARE_OVERHEAT_PROTECTION (GPIO)")
-                logger.info("Hardware GPIO protection enabled.")
+                self.pinHwFault = DigitalInputDevice(GPIO_HW_FAULT, pull_up=True, bounce_time=None)
+                # With pull_up, activation is falling and deactivation is rising.
+                self.pinHwFault.when_activated = lambda: self._TriggerProtection("GPIO20 HIGH->LOW")
+                self.pinHwFault.when_deactivated = lambda: self._TriggerProtection("GPIO20 LOW->HIGH")
+                self._gpioReady = True
+                logger.info("GPIO20 protection enabled on both edges, debounce disabled")
             except Exception as e:
                 logger.warning(f"Failed to initialize GPIO: {e}")
         else:
             logger.warning("Hardware protection DISABLED (debug mode).")
 
     def SetAmplifierEnable(self, active: bool):
-        self.ampEnabled = active
-        if self.pinAmpEnable:
-            if active:
-                self.pinAmpEnable.on()
-                logger.info("Amplifier Enabled")
-            else:
-                self.pinAmpEnable.off()
-                logger.info("Amplifier Disabled")
+        with self._outputLock:
+            if active and (self._tripPending or (self._enabled and not self._gpioReady)):
+                raise RuntimeError("Protection pending or GPIO not ready")
+            if self.pinAmpEnable is not None:
+                if active:
+                    self.pinAmpEnable.on()
+                else:
+                    self.pinAmpEnable.off()
+            self.ampEnabled = active
+        logger.info("Amplifier %s", "Enabled" if active else "Disabled")
 
     def Beep(self, duration_s: float):
+        if self.pinBeep is None:
+            return
         def _start_beep():
             if self._beepTask and not self._beepTask.done():
                 self._beepTask.cancel()
@@ -62,10 +75,30 @@ class HWProtect:
             self.pinBeep.off()
 
     def _TriggerProtection(self, reason: str):
-        self.SetAmplifierEnable(False)
-        logger.error(reason)
-        if self.engineCtrl:
-            self.engineCtrl.stopTest(reason)
+        # gpiozero invokes callbacks off the asyncio thread. Cut power here,
+        # before any logging, task cancellation or FPGA acknowledgement.
+        with self._outputLock:
+            self.tripSequence += 1
+            if self._tripPending:
+                return
+            self._tripPending = True
+            self.ampEnabled = False
+            try:
+                if self.pinAmpEnable is not None:
+                    self.pinAmpEnable.off()
+            except Exception:
+                self._gpioReady = False
+                logger.exception("GPIO21 disable failed; further starts blocked")
+        self.loop.call_soon_threadsafe(self._finishProtection, reason)
+
+    def _finishProtection(self, reason):
+        try:
+            if self.engineCtrl is not None:
+                self.engineCtrl.stopTest(reason)
+            logger.error("Output disabled by protection: %s", reason)
+        finally:
+            with self._outputLock:
+                self._tripPending = False
 
 
     async def _MonitorLoop(self):

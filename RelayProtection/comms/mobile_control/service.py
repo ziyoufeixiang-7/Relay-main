@@ -767,7 +767,11 @@ class Gateway:
                 if client.role == 'remote' and cmd not in TEST_COMMANDS and not (cmd == 'sysConfig' and command.get('action') in REMOTE_SYSTEM_ACTIONS):
                     await self.reject(client, 'local_only', request_id)
                     return
-                if self.ui_mirror and cmd == 'start' and any(entry.get('module') == command.get('module') and entry.get('canControlTrial') is False for entry in MIRROR_DEFINITIONS.values()):
+                playback = command.get('module') == 'waveform_playback'
+                if playback and client.role != 'local':
+                    await self.reject(client, 'display_only', request_id)
+                    return
+                if self.ui_mirror and cmd == 'start' and not playback and any(entry.get('module') == command.get('module') and entry.get('canControlTrial') is False for entry in MIRROR_DEFINITIONS.values()):
                     await self.reject(client, 'display_only', request_id)
                     return
                 if cmd == 'start' and not self.idle():

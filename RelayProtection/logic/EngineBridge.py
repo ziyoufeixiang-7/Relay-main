@@ -44,8 +44,19 @@ class EngineBridge:
     def manualTrig(self, targetId: int):
         self._hw_loop.call_soon_threadsafe(self._engine.manualTrig, targetId)
 
-    def setDebounce(self, dbnc: int):
-        self._hw_loop.call_soon_threadsafe(self._engine.setDebounce, dbnc)
+    def cancelPlaybackActions(self):
+        self._hw_loop.call_soon_threadsafe(self._engine.cancelPlaybackActions)
+
+    async def playbackDo(self, value, active):
+        future = asyncio.run_coroutine_threadsafe(
+            self._engine.playbackDo(value, active), self._hw_loop)
+        return await asyncio.wrap_future(future)
+
+    def setDebounce(self, dbnc: int, freeze_phase=False):
+        if freeze_phase:
+            self._hw_loop.call_soon_threadsafe(self._engine.setDebounce, dbnc, True)
+        else:
+            self._hw_loop.call_soon_threadsafe(self._engine.setDebounce, dbnc)
 
     def upsertNodes(self, newNodes: dict):
         self._hw_loop.call_soon_threadsafe(self._engine.upsertNodes, newNodes)

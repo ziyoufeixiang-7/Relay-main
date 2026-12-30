@@ -30,6 +30,8 @@ class ApiNodeData:
     diMatchId: Optional[int] = None
     timeoutMs: Optional[int] = None
     timeoutId: Optional[int] = None
+    deadlinesMs: Optional[List[float]] = None
+    preHz: Optional[float] = None
     
 class BaseApi:
     _REGISTRY = []

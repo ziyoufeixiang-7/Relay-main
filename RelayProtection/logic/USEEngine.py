@@ -1,9 +1,33 @@
 import asyncio
+import sys
+import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import List, Optional
 from logic.FPGACodec import HWCodec, HWConfig
 from logic.Calibration import calib
+from utils.SysLogger import GetLogger
+
+logger = GetLogger("DDS")
+
+
+@dataclass(slots=True)
+class DdsTiming:
+    """Host dispatch lateness, not measured analog phase or amplitude."""
+    warnings: int = 0
+    worst: float = 0.0
+    late_preloads: int = 0
+
+    def record(self, late, margin):
+        self.worst = max(self.worst, late)
+        if margin < 0:
+            self.late_preloads += 1
+        if late > .002 or margin < 0:
+            self.warnings += 1
+            return True
+        return False
+
 
 @dataclass(slots=True)
 class USENode:
@@ -25,6 +49,8 @@ class USENode:
     diMatchId: Optional[int] = None
     timeoutMs: Optional[int] = None
     timeoutId: Optional[int] = None
+    deadlinesMs: Optional[List[float]] = None
+    preHz: Optional[float] = None
 
 class USEEngine:
     def __init__(self, hwGateway, emitEvent):
@@ -72,9 +98,19 @@ class USEEngine:
     def start(self):
         self._spawn(self.coreLoop())
 
-    def setDebounce(self, dbnc: int):
+    def setDebounce(self, dbnc: int, freeze_phase=False):
+        # Keep the accumulator at zero from reset until the first DDS segment.
+        if freeze_phase or getattr(self, "_freezePhase", False):
+            self._freezePhase = freeze_phase
+            self._setInitialFrequency(0.0 if freeze_phase else 50.0)
         self.dbncUs = int(dbnc * 327.68)
         self.nodes[0x0000].baseFrame[-1] = HWCodec.BuildSystemFrame(HWCodec.SYS_SET_DBNC, dbnc)
+
+    def _setInitialFrequency(self, freq):
+        self.nodes[0].baseFrame[1:-2] = [
+            HWCodec.BuildParamFrame(HWCodec.DDS_WR_SHADOW, 0xFF, 1 << ch,
+                                    *calib.PhysToReg(ch, 0, 0.0, freq))
+            for ch in HWConfig.ACTIVE_CHANNELS]
 
     def upsertNodes(self, newNodes: dict):
         self.nodes.update(newNodes)
@@ -128,16 +164,33 @@ class USEEngine:
 
     async def _doLoop(self, t0: float):
         for packed in self.node.doActions:
-            wake = t0 + (((packed >> 8) & 0xFFFF) / 1000.0)
+            if isinstance(packed, tuple):
+                delay_ms, value = packed
+            else:
+                delay_ms, value = (packed >> 8) & 0xFFFF, packed & 0xFF
+            wake = t0 + delay_ms / 1000.0
             remain = wake - time.perf_counter()
             if remain > 0.002:
                 await asyncio.sleep(remain - 0.002)
             while time.perf_counter() < wake:
                 await asyncio.sleep(0)
-            self._emitDo(packed & 0xFF, await asyncio.shield(self.setDo(packed & 0xFF)))
+            self._emitDo(value, await asyncio.shield(self.setDo(value)))
 
     async def setDo(self, doValue: int) -> int:
         return await self.flush([HWCodec.BuildSystemFrame(HWCodec.SYS_SET_DO, doValue)])
+
+    async def playbackDo(self, value, active):
+        # Recheck ownership after any outstanding hardware write has finished.
+        async with self.hwLock:
+            if not active() or self.nodeId != 2 or self.trigTarget == 0xFFFF:
+                return None
+            self.flushNoAck([HWCodec.BuildSystemFrame(HWCodec.SYS_SET_DO, value)])
+            return await self.waitForAck(self.sentCount)
+
+    def cancelPlaybackActions(self):
+        if self._doTask:
+            self._doTask.cancel()
+        self.triggerEvent.set()
 
     # emitEvent codes:
     # 0: VALUE_UPDATE  [0, nodeId, tick, timestamp]
@@ -159,7 +212,14 @@ class USEEngine:
         return r if (r := await self.sleep(t + 100000)) is not None else 0xFFFF
 
     def manualTrig(self, targetId: int):
+        if targetId == 0xFFFF:
+            if self._doTask:
+                self._doTask.cancel()
+        elif self.trigTarget == 0xFFFF:
+            return
         self.trigTarget = targetId
+        if targetId == 0xFFFF:
+            self.triggerEvent.set()
 
     def _popManualTrig(self) -> Optional[int]:
         if (tgt := self.trigTarget) is not None:
@@ -198,15 +258,18 @@ class USEEngine:
         return self._evalTrig()
 
     async def runStatic(self) -> int:
-        self._emitUp(0, await self.flush(self.node.baseFrame + self.upFrame))
+        stamp = await self.flush(self.node.baseFrame + self.upFrame)
+        self._staticStamp = stamp
+        self._emitUp(0, stamp)
         t = time.perf_counter()
         self.spawnDo(t)
         self.startTimeout(t)
         return await self.sleepForever(t)
 
     async def runSweep(self) -> int:
+        if self.node.deadlinesMs:
+            return await self.runDds()
         if not self.node.stepFrames: return await self.runStatic()
-
         count = len(self.node.stepFrames)
         iv = self.node.interval / 1000.0
 
@@ -226,6 +289,138 @@ class USEEngine:
         if self.node.countOverId is not None:
             return self.node.countOverId
         return await self.sleepForever(t)
+
+    async def runDds(self):
+        # The gateway and the pinned hardware loop share one CPython GIL.
+        # Bound the interpreter timeslice only during playback. This is a
+        # scheduling hint, never a substitute for checking actual deadlines.
+        previous = sys.getswitchinterval()
+        change = previous > .0002
+        nice = None
+        try:
+            # Linux nice applies to this native thread only. Stay in the
+            # normal scheduler class; never change the UI or GPIO priority.
+            if sys.platform == "linux" and threading.current_thread() is not threading.main_thread():
+                try:
+                    current = os.getpriority(os.PRIO_PROCESS, 0)
+                    if current > -8:
+                        os.setpriority(os.PRIO_PROCESS, 0, -8)
+                        nice = current
+                except OSError as exc:
+                    logger.warning("DDS priority unchanged: %s", exc)
+            if change:
+                sys.setswitchinterval(.0002)
+            return await self._runDdsSegments()
+        finally:
+            if change:
+                sys.setswitchinterval(previous)
+            if nice is not None:
+                try:
+                    os.setpriority(os.PRIO_PROCESS, 0, nice)
+                except OSError as exc:
+                    logger.warning("DDS priority restore failed: %s", exc)
+
+    async def _runDdsSegments(self):
+        node = self.node
+        self._timeoutAt = None
+        loaded = await self.flush(node.baseFrame)
+        if loaded < 0 or self.trigTarget == 0xFFFF:
+            return 0xFFFF
+        if node.preHz:
+            # The DDS phase accumulator keeps advancing during the wait.
+            # Start at the next full cycle, using the FPGA's wrapped us clock.
+            if self._staticStamp < 0:
+                self.errorReason = "DDS 故障前状态未确认"
+                return 0xFFFF
+            elapsed = ((loaded - self._staticStamp) & 0xffffffff) / 1e6
+            period = 1 / node.preHz
+            align = (-elapsed) % period
+            if align < .001:
+                align += period
+            if (target := await self.sleep(time.perf_counter() + align)) is not None:
+                return target
+        tick = 0
+        count = len(node.deadlinesMs)
+        timing = DdsTiming()
+        deadline = None
+        last_warning = -1.0
+        shift = 0.0
+        while True:
+            offset = node.deadlinesMs[tick]
+            if (target := self._evalTrig()) is not None:
+                return target
+            # Check again under the serial lock: a DO write may have held it.
+            warning = None
+            async with self.hwLock:
+                if (target := self._evalTrig()) is not None:
+                    return target
+                if deadline is not None:
+                    now = time.perf_counter()
+                    late = now - deadline
+                    # Do not dispatch a burst of stale updates. Preserve wall
+                    # clock stop deadlines while allowing the waveform to slip.
+                    if late > .005:
+                        shift += late
+                    if timing.record(late, margin) and now - last_warning >= 1:
+                        detail = (f"DDS 第{boundary_tick}段 "
+                                  f"预装余量 {margin*1000:.2f} ms，调度延迟 {late*1000:.2f} ms")
+                        last_warning = now
+                        warning = detail
+                self.flushNoAck(self.upFrame)
+                stamp = await self.waitForAck(self.sentCount)
+            if warning:
+                logger.warning("%s，已确认传输，继续回放，累计 %d 次，最大 %.2f ms，"
+                               "预装迟到 %d 次，时间轴顺延 %.2f ms",
+                               warning, timing.warnings, timing.worst*1000,
+                               timing.late_preloads, shift*1000)
+            if stamp < 0 or self.trigTarget == 0xFFFF:
+                return 0xFFFF
+            if tick == 0:
+                origin = time.perf_counter()
+                self.startTimeout(origin)
+                self.spawnDo(origin)
+            self._emitUp(tick, stamp)
+            deadline = origin + shift + offset / 1000
+            if self._timeoutAt is not None and self._timeoutAt <= deadline:
+                target = await self.sleep(self._timeoutAt)
+                self.cancelPlaybackActions()
+                return target or 0xFFFF
+            if tick + 1 < count:
+                batch = (self.syncFrame if not tick else []) + node.stepFrames[tick]
+                # Allow ACKs up to 20 ms beyond the nominal boundary. Never
+                # flip the shadow bank until every frame is acknowledged.
+                try:
+                    async with asyncio.timeout(max(0, deadline+.020-time.perf_counter())
+                                               + time.get_clock_info("monotonic").resolution):
+                        if await self.flush(batch) < 0:
+                            return 0xFFFF
+                except TimeoutError:
+                    self.errorReason = f"DDS 第{tick+1}段预装等待 20 ms 后仍未收到完整应答"
+                    self.cancelPlaybackActions()
+                    return 0xFFFF
+            margin = deadline - time.perf_counter()
+            boundary_tick = tick + 1
+            # Use a timer for most of the interval and keep the loop responsive
+            # to stop, DI and DO callbacks during the last 3 ms.
+            if time.get_clock_info("monotonic").resolution <= .002:
+                while (slack := deadline - time.perf_counter()) > .003:
+                    self.triggerEvent.clear()
+                    if (target := self._evalTrig()) is not None:
+                        return target
+                    try:
+                        await asyncio.wait_for(self.triggerEvent.wait(), slack-.003)
+                    except asyncio.TimeoutError:
+                        pass
+            while deadline - time.perf_counter() > .0002 and self.trigTarget is None:
+                await asyncio.sleep(0)
+            # Avoid another event loop round trip in the last 200 us.
+            while time.perf_counter() < deadline and self.trigTarget is None:
+                pass
+            if (target := self._evalTrig()) is not None:
+                return target
+            tick += 1
+            if tick == count:
+                return 0xFFFF
 
     async def runReset(self) -> int:
         if not self.node.stepFrames or self.node.resetDo is None:

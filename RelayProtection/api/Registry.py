@@ -6,6 +6,7 @@ from api.ApiBaseTest import ApiBaseTest
 from api.ApiScanTest import ApiScanTest
 from api.ApiSlipTest import ApiSlipTest
 from api.ApiPowerSwingTest import ApiPowerSwingTest
+from api.ApiWaveformPlaybackTest import ApiWaveformPlaybackTest
 from api.ApiStatSequ import ApiStatSequ
 from api.ApiTimeMeas import ApiTimeMeas
 from api.ApiInvsTime import ApiInvsTime
@@ -19,6 +20,7 @@ BaseApi._REGISTRY = [
     ApiScanTest,
     ApiSlipTest,
     ApiPowerSwingTest,
+    ApiWaveformPlaybackTest,
     ApiStatSequ,
     ApiTimeMeas,
     ApiInvsTime,

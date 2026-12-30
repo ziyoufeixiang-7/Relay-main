@@ -1,5 +1,7 @@
 import asyncio
 import time
+import json
+from pathlib import Path
 from typing import Dict
 from utils.SysLogger import GetLogger
 from api.BaseApi import BaseApi, ApiNodeData
@@ -45,6 +47,8 @@ class EngineCtrl:
             case 0:
                 nodeId, tick, ts = evt[1], evt[2], evt[3]
                 if nodeId == 0xFFFF:
+                    if (self.errorReason or self.engine.errorReason) and hasattr(self.activeApi, "cancelPlayback"):
+                        self.activeApi.reason = "error"
                     # The terminal node's ACK is the only hardware timestamp
                     # available for closing the final state-sequence row.
                     # Keep this callback optional so other APIs are
@@ -68,6 +72,12 @@ class EngineCtrl:
                 self._handleValueUpdate(nodeId, tick)
                 if a := self.activeApi:
                     a.onUpdate(nodeId, tick, ts)
+                    if (self._module == "waveform_playback" and nodeId in (1, 2)
+                            and (tick == 0 or tick == a.total - 1 or
+                                 time.monotonic() - getattr(self, "_lastPlayback", 0) >= .1)):
+                        self._lastPlayback = time.monotonic()
+                        self._send({"type": "value_update", "playback": {
+                            "stage": nodeId, "played": a.played, "total": a.total}})
             case 1:
                 self._hwProtect.Beep(diBeepTime)
                 self.di = evt[1]
@@ -77,18 +87,52 @@ class EngineCtrl:
             case 2:
                 self.do = evt[1]
                 self.sendDo()
+                if callback := getattr(self.activeApi, "onDo", None):
+                    callback(self.do, evt[2])
+
+    def checkPlayback(self, hz, channels, mode):
+        if (14 * channels + 4) * 10 * hz > 230400:
+            raise ValueError("回放采样率与通道数超出串口带宽")
+        # Local commissioning data only. A WebSocket client cannot certify timing.
+        path = Path("config/waveform-playback-verified.json")
+        profiles = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        if not any(p["hz"] == hz and p["mode"] == mode and channels <= p["maxChannels"]
+                   for p in profiles):
+            raise ValueError(f"Unverified waveform playback: 该组合尚未完成实机时序验证（{hz} Hz，{channels} 路，{mode}）")
+
+    def playbackDo(self, owner, value):
+        async def write():
+            try:
+                ts = await self.engine.playbackDo(value, lambda: (
+                    self.running and owner is self.activeApi and not owner.reason))
+                if ts is not None and ts >= 0 and owner is self.activeApi:
+                    await self.onEvent([2, value, ts])
+            except Exception as exc:
+                if owner is self.activeApi:
+                    self.stopTest(f"Playback DO failed: {exc}")
+        asyncio.create_task(write())
 
     async def startTest(self, msg):
+        protect = getattr(self, "_hwProtect", None)
+        sequence = getattr(protect, "tripSequence", 0)
         if self.autoCal.is_running():
             self.sendError("Calibration is running, please stop it first")
             return
         async with self._startLock:
             if not self._stopEvent.is_set():
+                if msg.get("module") == "waveform_playback":
+                    await self._wsSend({"module": "waveform_playback", "type": "error", "msg": "Device busy"})
+                    return
+                if cancel := getattr(getattr(self, "activeApi", None), "cancelPlayback", None):
+                    cancel()
                 self.engine.manualTrig(0xFFFF)
                 await self._stopEvent.wait()
             # Calibration can start while a queued test awaits terminal ACK.
             if self.autoCal.is_running():
                 self.sendError("Calibration is running, please stop it first")
+                return
+            if sequence != getattr(protect, "tripSequence", 0):
+                self.sendProtection(cancelled=True)
                 return
             self._stopEvent.clear()
             try:
@@ -102,11 +146,27 @@ class EngineCtrl:
                 self.do = 0
                 self.state = {ch: {} for ch in HWConfig.ACTIVE_CHANNELS}
                 self.nodes = {}
-                debounce = msg.get("params", {}).get("debounce", 20)
+                if preflight := getattr(self.activeApi, "preflight", None):
+                    try:
+                        debounce = preflight(self, msg.get("params", {}))
+                    except Exception as exc:
+                        self.sendError(str(exc))
+                        self._doStop()
+                        return
+                else:
+                    debounce = msg.get("params", {}).get("debounce", 20)
                 hardware_debounce = getattr(self.activeApi, "hardware_debounce_ms", None)
                 if hardware_debounce is not None:
                     debounce = hardware_debounce(debounce)
-                self.engine.setDebounce(HWConfig.ConvertDbncToReg(debounce))
+                if sequence != getattr(protect, "tripSequence", 0):
+                    self.sendProtection(cancelled=True)
+                    self._doStop()
+                    return
+                dbnc = HWConfig.ConvertDbncToReg(debounce)
+                if getattr(self.activeApi, "dds", None):
+                    self.engine.setDebounce(dbnc, freeze_phase=True)
+                else:
+                    self.engine.setDebounce(dbnc)
                 self.engine.manualTrig(0x0000)
                 self.running = True
                 self.setAmplifier(True)
@@ -135,22 +195,44 @@ class EngineCtrl:
         self.engine.manualTrig(0xFFFF)
 
     def stopTest(self, reason: str = None):
+        gpio_trip = reason in ("GPIO20 HIGH->LOW", "GPIO20 LOW->HIGH")
         if self.autoCal.is_running():
             self.autoCal._stop()
+            if gpio_trip and not self.running:
+                self.sendProtection(reason)
         if not self.running:
             return
+        if cancel := getattr(self.activeApi, "cancelPlayback", None):
+            cancel()
+            self.engine.cancelPlaybackActions()
         self.running = False
         if reason:
             self.errorReason = reason
-        self.setAmplifier(False)
-        self.engine.manualTrig(0xFFFF)
+        try:
+            self.setAmplifier(False)
+        finally:
+            try:
+                self.engine.manualTrig(0xFFFF)
+            finally:
+                if gpio_trip:
+                    self.sendProtection(reason)
+                    self._notifiedProtection = reason
+
+    def sendProtection(self, reason=None, cancelled=False):
+        direction = {"GPIO20 HIGH->LOW": "高电平变为低电平",
+                     "GPIO20 LOW->HIGH": "低电平变为高电平"}.get(reason, "")
+        action = "已取消启动" if cancelled else "已请求紧急停机"
+        self._send({"type": "error", "code": "gpio20_protection",
+                    "msg": "GPIO20 保护动作" + ("（" + direction + "）" if direction else "") + "，" + action})
 
     def _doStop(self):
         self.setAmplifier(False)
         if reason := self.errorReason:
             self.errorReason = None
             logger.error(f"Engine forced terminal: {reason}")
-            self.sendError(reason)
+            if getattr(self, "_notifiedProtection", None) != reason:
+                self.sendError(reason)
+        self._notifiedProtection = None
         if a := self.activeApi:
             try:
                 a.onStop()
@@ -266,6 +348,7 @@ class EngineCtrl:
         return USENode(
             mode=n.mode,
             interval=n.interval,
+            deadlinesMs=n.deadlinesMs, preHz=n.preHz,
             resetTime=n.resetTime,
             baseFrame=self._compileDictToFrames(n.base, HWCodec.DDS_WR_SHADOW),
             resetFrame=self._compileDictToFrames(n.reset, HWCodec.DDS_WR_STAGE),
@@ -302,8 +385,30 @@ class EngineCtrl:
                         self._lastTelemetryTs = time.monotonic()
                         self.sendValueUpdate(target, self.state)
 
+    async def _previewDds(self, msg):
+        # Pure compilation only. Never attach this API to the running engine,
+        # enqueue a node, change DO, or enable the amplifier.
+        reply = dict(module="waveform_playback", type="dds_preview", token=msg.get("token"))
+        try:
+            if not self._stopEvent.is_set() or self.autoCal.is_running():
+                raise ValueError("设备忙")
+            p = msg["params"]
+            if p.get("playbackMode") != "dds":
+                raise ValueError("需要 DDS 参数")
+            api = self._createApi("waveform_playback")
+            reply["curves"] = {}
+            api.preflight(None, p, reply["curves"])
+            node = self._compileNode(api.plan[2])
+            reply.update(dds=api.dds, total=api.total, durationMs=api.total*1000/p["hz"],
+                         maxFrames=max(map(len, [node.baseFrame, *(node.stepFrames or [])])))
+        except Exception as exc:
+            reply["error"] = str(exc)
+        await self._wsSend(reply)
+
     async def HandleCommand(self, msg: dict):
         match msg.get("cmd"):
+            case "dds_preview" if msg.get("module") == "waveform_playback":
+                await self._previewDds(msg)
             case "start":
                 await self.startTest(msg)
             case "stop":
