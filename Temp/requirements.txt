@@ -3,6 +3,7 @@
 # ============================================
 
 # --- 运行时必需 ---
+numpy                   # DDS 波形回放最小二乘求解
 websockets              # WebSocket 服务端通信 (WSGateway.py)
 orjson                  # 高性能 JSON 序列化 (WSGateway.py)
 pyserial-asyncio        # 异步串口通信 FPGA (HWGateway.py)，自动安装 pyserial

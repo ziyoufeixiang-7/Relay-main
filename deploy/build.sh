@@ -49,6 +49,7 @@ fi
 
 if [ "$PACK_ONLY" = false ]; then
 
+"$VENV/bin/python" -c "import numpy" || { echo "Install NumPy in the build virtual environment before compiling." >&2; exit 1; }
 check_frequency_template "$SRC_DIR/config/calibration_ac_frequency.json"
 
 echo "==== Nuitka Standalone Build ===="
@@ -63,6 +64,7 @@ start_stamp="$(compile_source_stamp)"
     --standalone \
     --output-dir="$BUILD_DIR" \
     --include-package=api \
+    --include-package=numpy \
     --include-package=calc \
     --include-package=comms \
     --include-package=logic \

@@ -11,6 +11,10 @@ if '--visa-worker' in sys.argv:
 
 if '--self-check' in sys.argv:
     # Compiled-artifact verification must never open serial/GPIO or start engines.
+    import numpy as np
+    coefficients, *_ = np.linalg.lstsq(np.eye(2), np.ones(2), rcond=None)
+    if not np.allclose(coefficients, np.ones(2)):
+        raise RuntimeError("Packaged NumPy DDS solver self-check failed")
     from comms.mobile_control.integrated import IntegratedGateway
     gateway = IntegratedGateway()
     from pathlib import Path
