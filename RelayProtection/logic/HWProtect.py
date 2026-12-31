@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import time
+import uuid
 from utils.SysLogger import GetLogger
 from logic.FPGACodec import HWConfig
 from gpiozero import DigitalOutputDevice, DigitalInputDevice
@@ -26,6 +27,9 @@ class HWProtect:
         self._tripPending = False
         self._gpioReady = False
         self.tripSequence = 0
+        self.faultId = None
+        self._session = uuid.uuid4().hex
+        self._needsReset = False
         self.ampEnabled = False
         self._beepTask = None
         self.loop = asyncio.get_running_loop()
@@ -38,21 +42,77 @@ class HWProtect:
                 self.pinHwFault = DigitalInputDevice(GPIO_HW_FAULT, pull_up=True, bounce_time=None)
                 # With pull_up, activation is falling and deactivation is rising.
                 self.pinHwFault.when_activated = lambda: self._TriggerProtection("GPIO20 HIGH->LOW")
-                self.pinHwFault.when_deactivated = lambda: self._TriggerProtection("GPIO20 LOW->HIGH")
                 self._gpioReady = True
-                logger.info("GPIO20 protection enabled on both edges, debounce disabled")
+                logger.info("GPIO20 protection enabled on falling edge, debounce disabled")
             except Exception as e:
                 logger.warning(f"Failed to initialize GPIO: {e}")
         else:
             logger.warning("Hardware protection DISABLED (debug mode).")
 
+    def resetCompleted(self):
+        with self._outputLock:
+            self._needsReset = False
+
+    def acknowledgeFault(self, fault_id):
+        with self._outputLock:
+            if not fault_id or fault_id != self.faultId:
+                return "保护状态已变化，请重新确认。"
+            if self._tripPending or self._needsReset or self.ampEnabled:
+                return "尚未确认停机复位完成，请检查设备。"
+            if not self._gpioReady:
+                return "GPIO 异常，禁止重新启动。"
+            try:
+                if self.pinAmpEnable.is_active or self.pinHwFault.is_active:
+                    return "请确认功放已关闭且 GPIO20 已恢复高电平。"
+            except Exception:
+                return "读取 GPIO 失败，禁止重新启动。"
+            self.faultId = None
+            return None
+
+    def faultInputHigh(self):
+        # Read-only telemetry. Never drive the external fault line.
+        with self._outputLock:
+            if not self._gpioReady or self._tripPending:
+                return None
+            try:
+                return not self.pinHwFault.is_active
+            except Exception:
+                return None
+
+    def _checkFaultInput(self):
+        # pull_up=True maps physical LOW to is_active. A held fault
+        # produces no new falling edge when the amplifier is restarted.
+        try:
+            fault = self.pinHwFault.is_active
+        except Exception as exc:
+            self._gpioReady = False
+            raise RuntimeError("GPIO20 读取失败，功放已锁定") from exc
+        if fault:
+            raise RuntimeError("GPIO20 故障信号仍为低电平，禁止开启功放")
+
     def SetAmplifierEnable(self, active: bool):
         with self._outputLock:
+            if active and self.faultId:
+                raise RuntimeError("GPIO20 保护尚未确认，禁止开启功放")
             if active and (self._tripPending or (self._enabled and not self._gpioReady)):
                 raise RuntimeError("Protection pending or GPIO not ready")
             if self.pinAmpEnable is not None:
                 if active:
-                    self.pinAmpEnable.on()
+                    try:
+                        if self._enabled:
+                            self._checkFaultInput()
+                        self.pinAmpEnable.on()
+                        # A callback arriving during on() must wait for this lock.
+                        if self._enabled:
+                            self._checkFaultInput()
+                    except Exception:
+                        self.ampEnabled = False
+                        try:
+                            self.pinAmpEnable.off()
+                        except Exception:
+                            self._gpioReady = False
+                            raise
+                        raise
                 else:
                     self.pinAmpEnable.off()
             self.ampEnabled = active
@@ -79,8 +139,10 @@ class HWProtect:
         # before any logging, task cancellation or FPGA acknowledgement.
         with self._outputLock:
             self.tripSequence += 1
-            if self._tripPending:
-                return
+            if reason == "GPIO20 HIGH->LOW":
+                self.faultId = f"{self._session}-{self.tripSequence}"
+                self._needsReset |= self.ampEnabled
+            pending = self._tripPending
             self._tripPending = True
             self.ampEnabled = False
             try:
@@ -88,14 +150,22 @@ class HWProtect:
                     self.pinAmpEnable.off()
             except Exception:
                 self._gpioReady = False
-                logger.exception("GPIO21 disable failed; further starts blocked")
-        self.loop.call_soon_threadsafe(self._finishProtection, reason)
+                try:
+                    self.pinAmpEnable.off()
+                except Exception:
+                    self.ampEnabled = True  # Output state unknown; assume active.
+                    logger.exception("GPIO21 cutoff retry failed; further starts blocked")
+                else:
+                    logger.error("GPIO21 cutoff required a retry; further starts blocked")
+        # Coalesce notifications only. Every edge retries the physical cutoff.
+        if not pending:
+            self.loop.call_soon_threadsafe(self._finishProtection, reason)
 
     def _finishProtection(self, reason):
         try:
             if self.engineCtrl is not None:
                 self.engineCtrl.stopTest(reason)
-            logger.error("Output disabled by protection: %s", reason)
+            logger.error("Protection stop requested: %s", reason)
         finally:
             with self._outputLock:
                 self._tripPending = False

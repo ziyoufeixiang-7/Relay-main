@@ -156,7 +156,7 @@ class IntegratedGateway(Gateway):
         # Existing on-device pages send raw commands. Use the SAME lease, stop
         # and idle checks as new clients. Never unwrap remote raw commands.
         if (client.role == 'local' and isinstance(data, dict) and 'gateway' not in data
-                and data.get('cmd') in ('start', 'stop', 'update_static', 'next_node', 'autoCal', 'sysConfig')):
+                and data.get('cmd') in ('start', 'stop', 'update_static', 'next_node', 'autoCal', 'sysConfig', 'gpio20_ack')):
             data = {'gateway': True, 'action': 'command', 'requestId': uuid.uuid4().hex, 'command': data}
         await super().handle(client, data)
 

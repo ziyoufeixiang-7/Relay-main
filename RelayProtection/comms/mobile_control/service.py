@@ -764,7 +764,7 @@ class Gateway:
                 if not self.fresh() or self.phase not in {'local', 'remote'}:
                     await self.reject(client, 'device_unavailable', request_id)
                     return
-                if client.role == 'remote' and cmd not in TEST_COMMANDS and not (cmd == 'sysConfig' and command.get('action') in REMOTE_SYSTEM_ACTIONS):
+                if client.role == 'remote' and cmd not in TEST_COMMANDS and cmd != 'gpio20_ack' and not (cmd == 'sysConfig' and command.get('action') in REMOTE_SYSTEM_ACTIONS):
                     await self.reject(client, 'local_only', request_id)
                     return
                 playback = command.get('module') == 'waveform_playback'

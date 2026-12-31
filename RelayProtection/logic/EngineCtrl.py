@@ -22,7 +22,7 @@ class EngineCtrl:
         self.autoCal = AutoCal(
             self._send, self.engine.sendBytes, self.setAmplifier,
             send_frames=getattr(self.engine, "sendFrames", None) or getattr(self.engine, "flush", None),
-            can_start=lambda: self._stopEvent.is_set() and not self.running,
+            can_start=lambda: self._stopEvent.is_set() and not self.running and not self._faultLocked(),
             state_update=self._calibrationState,
             on_saved=getattr(self.engine, "refreshCalibration", None),
         )
@@ -42,11 +42,16 @@ class EngineCtrl:
         self._stopEvent.set()
         self._startLock = asyncio.Lock()
 
+    def _faultLocked(self):
+        return isinstance(getattr(getattr(self, "_hwProtect", None), "faultId", None), str)
+
     async def onEvent(self, evt):
         match evt[0]:
             case 0:
                 nodeId, tick, ts = evt[1], evt[2], evt[3]
                 if nodeId == 0xFFFF:
+                    if ts is not None and ts >= 0 and self._faultLocked():
+                        self._hwProtect.resetCompleted()
                     if (self.errorReason or self.engine.errorReason) and hasattr(self.activeApi, "cancelPlayback"):
                         self.activeApi.reason = "error"
                     # The terminal node's ACK is the only hardware timestamp
@@ -115,6 +120,10 @@ class EngineCtrl:
     async def startTest(self, msg):
         protect = getattr(self, "_hwProtect", None)
         sequence = getattr(protect, "tripSequence", 0)
+        if self._faultLocked():
+            self.sendProtection(cancelled=True)
+            self.sendStop()
+            return
         if self.autoCal.is_running():
             self.sendError("Calibration is running, please stop it first")
             return
@@ -195,7 +204,7 @@ class EngineCtrl:
         self.engine.manualTrig(0xFFFF)
 
     def stopTest(self, reason: str = None):
-        gpio_trip = reason in ("GPIO20 HIGH->LOW", "GPIO20 LOW->HIGH")
+        gpio_trip = reason == "GPIO20 HIGH->LOW"
         if self.autoCal.is_running():
             self.autoCal._stop()
             if gpio_trip and not self.running:
@@ -219,8 +228,7 @@ class EngineCtrl:
                     self._notifiedProtection = reason
 
     def sendProtection(self, reason=None, cancelled=False):
-        direction = {"GPIO20 HIGH->LOW": "高电平变为低电平",
-                     "GPIO20 LOW->HIGH": "低电平变为高电平"}.get(reason, "")
+        direction = "高电平变为低电平" if reason == "GPIO20 HIGH->LOW" else ""
         action = "已取消启动" if cancelled else "已请求紧急停机"
         self._send({"type": "error", "code": "gpio20_protection",
                     "msg": "GPIO20 保护动作" + ("（" + direction + "）" if direction else "") + "，" + action})
@@ -287,7 +295,9 @@ class EngineCtrl:
         self._send({"type": "stop"})
 
     def sendLoad(self, thermal: float, active: bool):
-        self._send({"type": "load", "thermal": thermal, "active": active})
+        self._send({"type": "load", "thermal": thermal, "active": active,
+                    "gpio20High": self._hwProtect.faultInputHigh(),
+                    "gpio20Fault": self._hwProtect.faultId})
 
     def sendValueUpdate(self, targetDict: dict, src: dict = None):
         snapshot = getattr(self.activeApi, "_calibrationSnapshot", None)
@@ -309,6 +319,8 @@ class EngineCtrl:
 
     def _calibrationState(self, ch=None, layer=None, registers=None):
         if ch is None:
+            if self._faultLocked():
+                self._hwProtect.resetCompleted()
             self.state = {channel: {} for channel in HWConfig.ACTIVE_CHANNELS}
         else:
             self.state[ch][layer] = list(registers)
@@ -407,6 +419,12 @@ class EngineCtrl:
 
     async def HandleCommand(self, msg: dict):
         match msg.get("cmd"):
+            case "gpio20_ack":
+                fault = msg.get("faultId")
+                error = "请等待试验结束和复位完成。"
+                if self._stopEvent.is_set() and not self.running and not self.autoCal.is_running():
+                    error = self._hwProtect.acknowledgeFault(fault)
+                await self._wsSend(dict(type="gpio20_ack", faultId=fault, error=error))
             case "dds_preview" if msg.get("module") == "waveform_playback":
                 await self._previewDds(msg)
             case "start":
