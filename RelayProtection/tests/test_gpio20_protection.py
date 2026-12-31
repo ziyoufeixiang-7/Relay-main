@@ -83,10 +83,11 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
             await self.ctrl.HandleCommand(ack)
             self.assertIsNotNone(self.protect.faultId)
             self.fault.drive_high()
+            await asyncio.sleep(0)
             self.assertTrue(self.protect.faultInputHigh())
             await asyncio.sleep(0)
             self.assertFalse(self.amp.state)
-            self.assertEqual(self.protect.tripSequence, cycle + 1)
+            self.assertEqual(self.protect.tripSequence, 2 * (cycle + 1))
             with self.assertRaises(RuntimeError):
                 self.protect.SetAmplifierEnable(True)
             await self.ctrl.HandleCommand(ack)
@@ -151,13 +152,13 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.protect._gpioReady)
         await asyncio.sleep(0)
 
-    async def test_only_next_falling_edge_retries_failed_cutoff(self):
+    async def test_rising_edge_retries_failed_cutoff(self):
         self.protect.SetAmplifierEnable(True)
         with patch.object(self.protect.pinAmpEnable, "off", side_effect=OSError()):
             self.fault.drive_low()
         self.assertTrue(self.amp.state)
         self.fault.drive_high()
-        self.assertTrue(self.amp.state)
+        self.assertFalse(self.amp.state)
         self.fault.drive_low()
         self.assertFalse(self.amp.state)
         await asyncio.sleep(0)
@@ -165,15 +166,19 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
             self.protect.SetAmplifierEnable(True)
 
     async def test_load_reports_physical_recovery_without_restart(self):
+        self.protect.SetAmplifierEnable(True)
         self.fault.drive_low()
         await asyncio.sleep(0)
         for high in (False, True):
             if high:
                 self.fault.drive_high()
+            await asyncio.sleep(0)
             EngineCtrl.sendLoad(self.ctrl, 0, False)
             self.assertIs(self.ctrl._send.call_args.args[0]["gpio20High"], high)
+            self.assertTrue(self.ctrl._send.call_args.args[0]["ampOff"])
+            self.assertFalse(self.ctrl._send.call_args.args[0]["resetAck"])
             self.assertFalse(self.amp.state)
-        self.assertEqual(self.protect.tripSequence, 1)
+        self.assertEqual(self.protect.tripSequence, 2)
 
     async def test_terminal_does_not_repeat_protection(self):
         self.ctrl.stopTest("GPIO20 HIGH->LOW")
@@ -192,7 +197,7 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
         stop.assert_called_once()
         self.ctrl._send.assert_called_once()
         self.assertEqual(self.ctrl._send.call_args.args[0]["code"], "gpio20_protection")
-        self.assertEqual(self.protect.tripSequence, 1)
+        self.assertEqual(self.protect.tripSequence, 2)
 
     async def test_idle_change_does_not_start_output(self):
         self.ctrl.running = False

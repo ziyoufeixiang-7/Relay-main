@@ -84,7 +84,7 @@ API 层使用 0-15 的连续索引，通过 `HWConfig.MapChannel(api_ch)` 映射
 
 [HWProtect.py](file:///home/pi/Desktop/Relay/RelayProtection/logic/HWProtect.py) 负责：
 
-- **GPIO 功放控制**：GPIO21 高电平使能功放，GPIO26 控制蜂鸣器。GPIO20 配置上拉，仅下降沿关断功放，不消抖。使能前后检查 GPIO20，低电平禁止输出。恢复高电平不会自动开启功放。
+- **GPIO 功放控制**：GPIO21 高电平使能功放，GPIO26 控制蜂鸣器。GPIO20 上拉输入，双边沿关断，无消抖。输出期间触发保护后，须收到 FPGA 复位应答、确认 GPIO21 已关闭且 GPIO20 已回高，再由用户确认解锁。解锁不会启动输出。
 - **虚拟温度模型**：对电流通道的寄存器幅值进行 I²t 积分，模拟温升。幅度值从 `U32` 右移 16 位后需做 `I16` 有符号校正（`v >= 32768 → v -= 65536`），防止负幅度被错误解读为极大正值导致假性过热保护
 
 > [!NOTE]

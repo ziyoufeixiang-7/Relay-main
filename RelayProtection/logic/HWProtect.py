@@ -42,8 +42,9 @@ class HWProtect:
                 self.pinHwFault = DigitalInputDevice(GPIO_HW_FAULT, pull_up=True, bounce_time=None)
                 # With pull_up, activation is falling and deactivation is rising.
                 self.pinHwFault.when_activated = lambda: self._TriggerProtection("GPIO20 HIGH->LOW")
+                self.pinHwFault.when_deactivated = lambda: self._TriggerProtection("GPIO20 LOW->HIGH")
                 self._gpioReady = True
-                logger.info("GPIO20 protection enabled on falling edge, debounce disabled")
+                logger.info("GPIO20 both edges, debounce disabled; reset acknowledgement required")
             except Exception as e:
                 logger.warning(f"Failed to initialize GPIO: {e}")
         else:
@@ -52,6 +53,16 @@ class HWProtect:
     def resetCompleted(self):
         with self._outputLock:
             self._needsReset = False
+
+    def resetStatus(self):
+        with self._outputLock:
+            if not self.faultId:
+                return {}
+            try:
+                off = self._gpioReady and not self.pinAmpEnable.is_active
+            except Exception:
+                off = False
+            return dict(resetAck=not self._needsReset, ampOff=off)
 
     def acknowledgeFault(self, fault_id):
         with self._outputLock:
@@ -139,9 +150,7 @@ class HWProtect:
         # before any logging, task cancellation or FPGA acknowledgement.
         with self._outputLock:
             self.tripSequence += 1
-            if reason == "GPIO20 HIGH->LOW":
-                self.faultId = f"{self._session}-{self.tripSequence}"
-                self._needsReset |= self.ampEnabled
+            was_enabled = self.ampEnabled
             pending = self._tripPending
             self._tripPending = True
             self.ampEnabled = False
@@ -157,6 +166,11 @@ class HWProtect:
                     logger.exception("GPIO21 cutoff retry failed; further starts blocked")
                 else:
                     logger.error("GPIO21 cutoff required a retry; further starts blocked")
+            if reason.startswith("GPIO20 ") and (was_enabled or self.faultId):
+                # A return to HIGH belongs to the same incident.
+                if was_enabled or reason == "GPIO20 HIGH->LOW":
+                    self.faultId = f"{self._session}-{self.tripSequence}"
+                self._needsReset |= was_enabled
         # Coalesce notifications only. Every edge retries the physical cutoff.
         if not pending:
             self.loop.call_soon_threadsafe(self._finishProtection, reason)

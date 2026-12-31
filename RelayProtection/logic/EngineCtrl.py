@@ -204,7 +204,7 @@ class EngineCtrl:
         self.engine.manualTrig(0xFFFF)
 
     def stopTest(self, reason: str = None):
-        gpio_trip = reason == "GPIO20 HIGH->LOW"
+        gpio_trip = reason in ("GPIO20 HIGH->LOW", "GPIO20 LOW->HIGH")
         if self.autoCal.is_running():
             self.autoCal._stop()
             if gpio_trip and not self.running:
@@ -228,7 +228,8 @@ class EngineCtrl:
                     self._notifiedProtection = reason
 
     def sendProtection(self, reason=None, cancelled=False):
-        direction = "高电平变为低电平" if reason == "GPIO20 HIGH->LOW" else ""
+        direction = {"GPIO20 HIGH->LOW": "高电平变为低电平",
+                     "GPIO20 LOW->HIGH": "低电平变为高电平"}.get(reason, "")
         action = "已取消启动" if cancelled else "已请求紧急停机"
         self._send({"type": "error", "code": "gpio20_protection",
                     "msg": "GPIO20 保护动作" + ("（" + direction + "）" if direction else "") + "，" + action})
@@ -297,7 +298,7 @@ class EngineCtrl:
     def sendLoad(self, thermal: float, active: bool):
         self._send({"type": "load", "thermal": thermal, "active": active,
                     "gpio20High": self._hwProtect.faultInputHigh(),
-                    "gpio20Fault": self._hwProtect.faultId})
+                    "gpio20Fault": self._hwProtect.faultId, **self._hwProtect.resetStatus()})
 
     def sendValueUpdate(self, targetDict: dict, src: dict = None):
         snapshot = getattr(self.activeApi, "_calibrationSnapshot", None)
