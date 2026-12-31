@@ -65,6 +65,7 @@ start_stamp="$(compile_source_stamp)"
     --output-dir="$BUILD_DIR" \
     --include-package=api \
     --include-package=numpy \
+    --nofollow-import-to=numpy.testing \
     --include-package=calc \
     --include-package=comms \
     --include-package=logic \
